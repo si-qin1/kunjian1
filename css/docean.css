@@ -181,3 +181,2597 @@
 .kc-verdict{margin:8px 0 0;font-size:12px;line-height:1.75;color:#1f3b4d}
 .kc-links{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;font-size:11px;color:#6b8299}
 @media (max-width:900px){.kc-rail{flex-wrap:wrap}.kc-dash{display:none}.kc-node{flex:1 1 46%}}
+/* ---- // =============================================================================
+// 鲲溟睿鉴 · 可解释深度决策智能模型 —— 核心算法
+// -----------------------------------------------------------------------------
+// 算法内核，不依赖任何第三方库：
+//   1) 神经网络：Dense / Dropout / LSTM / GRU / Conv1D / MaxPool1D /
+//      多尺度并行分支 / 序列容器，全部手写前向与反向传播；
+//   2) Adam 优化器 + 早停 + 最优权重复位；
+//   3) ARIMA：差分、条件最小二乘迭代估计、AIC 定阶、一步与多步滚动预测；
+//   4) WOA 鲸鱼优化算法（超参数寻优）；
+//   5) 岭回归线性自回归（闭式解，MS-LR 候选与混合模型线性旁路共用）；
+//   6) 管线：五传感器数据体检、自适应三集切分、模型训练与推理、
+//      多步滚动回测、指标、信息准则、预警命中统计、DM 检验、
+//      自助法预测区间、传感器 Shapley 与逐滞后遮挡解释、多准则选型。
+// logo / stats）、智能体与知识库（agent / tools / rag / km-knowledge / memory）、
+// 登录鉴权（auth）、销量预测页面流程（forecast）、以及浏览器专用的 base64
+// 权重序列化
+// =============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace km {
+
+constexpr double PI = 3.14159265358979323846;
+
+using Vec = std::vector<double>;
+using Seq = std::vector<Vec>;            // 一个序列（窗口）：T 个时刻 × F 个通道
+using Dataset = std::vector<Seq>;        // 样本集：若干窗口
+using Hp = std::map<std::string, double>;
+
+// -----------------------------------------------------------------------------
+// 一、基础工具：随机数、正态采样、参数初始化
+// -----------------------------------------------------------------------------
+
+// mulberry32：32 位伪随机数
+struct Rng {
+    uint32_t a;
+    explicit Rng(uint32_t seed = 1) : a(seed ? seed : 1u) {}
+
+    double next() {
+        a += 0x6D2B79F5u;
+        uint32_t t = (a ^ (a >> 15)) * (1u | a);
+        t = (t + (t ^ (t >> 7)) * (61u | t)) ^ t;
+        return double(t ^ (t >> 14)) / 4294967296.0;
+    }
+};
+
+// Box-Muller 标准正态
+inline double normal(Rng& r) {
+    double u = 0.0, v = 0.0;
+    while (u == 0.0) u = r.next();
+    while (v == 0.0) v = r.next();
+    return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * PI * v);
+}
+
+// Glorot 均匀初始化（与 Keras 默认一致）
+inline Vec glorot(int nin, int nout, Rng& r) {
+    double lim = std::sqrt(6.0 / double(nin + nout));
+    Vec W(size_t(nin) * nout);
+    for (double& w : W) w = (r.next() * 2.0 - 1.0) * lim;
+    return W;
+}
+
+// 行正交初始化（Gram-Schmidt），用于循环层的 recurrent 权重
+inline Vec orthRows(int rows, int cols, Rng& r) {
+    Vec M(size_t(rows) * cols);
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) M[size_t(i) * cols + j] = normal(r);
+    for (int i = 0; i < rows; i++) {
+        for (int j = 0; j < i; j++) {
+            double dot = 0.0;
+            for (int k = 0; k < cols; k++)
+                dot += M[size_t(i) * cols + k] * M[size_t(j) * cols + k];
+            for (int k = 0; k < cols; k++)
+                M[size_t(i) * cols + k] -= dot * M[size_t(j) * cols + k];
+        }
+        double nrm = 0.0;
+        for (int k = 0; k < cols; k++) nrm += M[size_t(i) * cols + k] * M[size_t(i) * cols + k];
+        nrm = std::sqrt(nrm);
+        if (nrm == 0.0) nrm = 1.0;
+        for (int k = 0; k < cols; k++) M[size_t(i) * cols + k] /= nrm;
+    }
+    return M;
+}
+
+inline double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+// -----------------------------------------------------------------------------
+// 二、层与容器：前向 / 反向 / 参数表
+// -----------------------------------------------------------------------------
+
+// 一组可训练参数：权重指针 + 同形状梯度指针
+struct Param {
+    Vec* w;
+    Vec* g;
+};
+
+struct Layer {
+    virtual ~Layer() = default;
+    virtual Seq forward(const Seq& x, bool training) = 0;
+    virtual Seq backward(const Seq& dy) = 0;
+    virtual std::vector<Param> params() { return {}; }
+};
+
+// 全连接层：逐时刻做 y = Wx + b
+struct Dense : Layer {
+    int n, m;
+    Vec W, b, gW, gb;
+    Seq xs;
+
+    Dense(int nin, int nout, Rng& r)
+        : n(nin), m(nout), W(glorot(nin, nout, r)), b(nout, 0.0),
+          gW(size_t(nin) * nout, 0.0), gb(nout, 0.0) {}
+
+    Seq forward(const Seq& x, bool) override {
+        xs = x;
+        Seq y(x.size(), Vec(m, 0.0));
+        for (size_t t = 0; t < x.size(); t++) {
+            y[t] = b;
+            for (int i = 0; i < n; i++) {
+                double xi = x[t][i];
+                if (xi == 0.0) continue;                 // 稀疏跳过，省一半乘法
+                const double* w = &W[size_t(i) * m];
+                for (int j = 0; j < m; j++) y[t][j] += xi * w[j];
+            }
+        }
+        return y;
+    }
+
+    Seq backward(const Seq& dy) override {
+        Seq dx(dy.size(), Vec(n, 0.0));
+        for (size_t t = 0; t < dy.size(); t++) {
+            for (int i = 0; i < n; i++) {
+                double xi = xs[t][i];
+                double* g = &gW[size_t(i) * m];
+                double s = 0.0;
+                if (xi != 0.0)
+                    for (int j = 0; j < m; j++) g[j] += xi * dy[t][j];
+                for (int j = 0; j < m; j++) s += W[size_t(i) * m + j] * dy[t][j];
+                dx[t][i] = s;
+            }
+            for (int j = 0; j < m; j++) gb[j] += dy[t][j];
+        }
+        return dx;
+    }
+
+    std::vector<Param> params() override { return {{&W, &gW}, {&b, &gb}}; }
+};
+
+// Dropout：训练时按比例置零并按 1/(1-p) 放大，推理时直通
+struct Dropout : Layer {
+    double p;
+    Rng r;                                     // 自带随机数发生器副本，避免持有外部引用失效
+    Seq mask;
+    bool hasMask = false;
+
+    Dropout(double rate, Rng& rr) : p(rate), r(rr) {}
+
+    Seq forward(const Seq& x, bool training) override {
+        hasMask = false;
+        if (!training || p <= 0.0) return x;
+        double keep = 1.0 / (1.0 - p);
+        mask = x;
+        for (Vec& step : mask)
+            for (double& v : step) v = (r.next() < p) ? 0.0 : keep;
+        hasMask = true;
+        Seq y = x;
+        for (size_t t = 0; t < x.size(); t++)
+            for (size_t c = 0; c < x[t].size(); c++) y[t][c] = x[t][c] * mask[t][c];
+        return y;
+    }
+
+    Seq backward(const Seq& dy) override {
+        if (!hasMask) return dy;
+        Seq d = dy;
+        for (size_t t = 0; t < dy.size(); t++)
+            for (size_t c = 0; c < dy[t].size(); c++) d[t][c] = dy[t][c] * mask[t][c];
+        return d;
+    }
+};
+
+// LSTM：门顺序 i / f / g / o，遗忘门偏置初值 +1（与 Keras unit_forget_bias 一致）
+struct LSTM : Layer {
+    int n, u, g, rs;                                  // rs = 1 表示输出整段序列
+    Vec W, U, b, gW, gU, gb;
+
+    struct Step {
+        Vec x, hp, cp, I, F, G, O, c, tc;
+    };
+    std::vector<Step> cache;
+
+    LSTM(int nin, int units, bool returnSeq, Rng& r)
+        : n(nin), u(units), g(4 * units), rs(returnSeq ? 1 : 0),
+          W(glorot(nin, 4 * units, r)), U(orthRows(units, 4 * units, r)), b(4 * units, 0.0),
+          gW(size_t(nin) * 4 * units, 0.0), gU(size_t(units) * 4 * units, 0.0), gb(4 * units, 0.0) {
+        for (int j = 0; j < units; j++) b[units + j] = 1.0;
+    }
+
+    Seq forward(const Seq& xs, bool) override {
+        int T = int(xs.size());
+        Vec z(g), hp(u, 0.0), cp(u, 0.0);
+        cache.assign(T, Step());
+        Seq out;
+        for (int t = 0; t < T; t++) {
+            const Vec& x = xs[t];
+            z = b;
+            for (int i = 0; i < n; i++) {                 // 输入侧：x · W
+                double xi = x[i];
+                if (xi == 0.0) continue;
+                const double* w = &W[size_t(i) * g];
+                for (int k = 0; k < g; k++) z[k] += xi * w[k];
+            }
+            for (int k = 0; k < u; k++) {                 // 隐状态侧：h⁻ · U
+                double hk = hp[k];
+                if (hk == 0.0) continue;
+                const double* wv = &U[size_t(k) * g];
+                for (int q = 0; q < g; q++) z[q] += hk * wv[q];
+            }
+            Vec I(u), Fg(u), Gg(u), O(u), c(u), h(u), tc(u);
+            for (int j = 0; j < u; j++) {
+                double iv = sig(z[j]), fv = sig(z[u + j]);
+                double gv = std::tanh(z[2 * u + j]), ov = sig(z[3 * u + j]);
+                double cv = fv * cp[j] + iv * gv, th = std::tanh(cv);
+                I[j] = iv; Fg[j] = fv; Gg[j] = gv; O[j] = ov;
+                c[j] = cv; tc[j] = th; h[j] = ov * th;
+            }
+            Step s;
+            s.x = x; s.hp = hp; s.cp = cp;
+            s.I = I; s.F = Fg; s.G = Gg; s.O = O; s.c = c; s.tc = tc;
+            cache[t] = std::move(s);
+            hp = h; cp = c;
+            if (rs) out.push_back(h);                     // 序列输出：每步都要留
+        }
+        if (!rs) out.push_back(hp);                       // 单值输出：只留最后一步
+        return out;
+    }
+
+    Seq backward(const Seq& dh) override {
+        int T = int(cache.size());
+        Vec dhp(u, 0.0), dcp(u, 0.0);
+        Seq dx(T);
+        for (int t = T - 1; t >= 0; t--) {
+            const Step& s = cache[t];
+            Vec dz(g, 0.0), dxi(n, 0.0);
+            for (int j = 0; j < u; j++) {
+                // 只有最后一步有外部梯度（序列输出时每步都有）
+                double dht = rs ? (t < int(dh.size()) ? dh[t][j] : 0.0)
+                                : (t == T - 1 ? dh[0][j] : 0.0);
+                double dhj = dht + dhp[j];
+                double dop = dhj * s.tc[j];
+                double dc = dhj * s.O[j] * (1.0 - s.tc[j] * s.tc[j]) + dcp[j];
+                double di = dc * s.G[j], dg = dc * s.I[j], df = dc * s.cp[j];
+                dz[j] = di * s.I[j] * (1.0 - s.I[j]);
+                dz[u + j] = df * s.F[j] * (1.0 - s.F[j]);
+                dz[2 * u + j] = dg * (1.0 - s.G[j] * s.G[j]);
+                dz[3 * u + j] = dop * s.O[j] * (1.0 - s.O[j]);
+                dcp[j] = s.F[j] * dc;
+            }
+            for (int i = 0; i < n; i++) {
+                double xi = s.x[i];
+                double* gw = &gW[size_t(i) * g];
+                double acc = 0.0;
+                if (xi != 0.0)
+                    for (int k = 0; k < g; k++) gw[k] += xi * dz[k];
+                for (int k = 0; k < g; k++) acc += W[size_t(i) * g + k] * dz[k];
+                dxi[i] = acc;
+            }
+            Vec dhPrev(u, 0.0);
+            for (int k = 0; k < u; k++) {
+                double hk = s.hp[k];
+                double* gu = &gU[size_t(k) * g];
+                if (hk != 0.0)
+                    for (int q = 0; q < g; q++) gu[q] += hk * dz[q];
+                double acc = 0.0;
+                for (int q = 0; q < g; q++) acc += U[size_t(k) * g + q] * dz[q];
+                dhPrev[k] = acc;
+            }
+            for (int k = 0; k < g; k++) gb[k] += dz[k];
+            dx[t] = dxi;
+            dhp = dhPrev;
+        }
+        return dx;
+    }
+
+    std::vector<Param> params() override { return {{&W, &gW}, {&U, &gU}, {&b, &gb}}; }
+};
+
+// GRU：更新门 z / 重置门 r，与 Keras 默认初始化一致
+struct GRU : Layer {
+    int n, u, g, rs;
+    Vec W, U, b, gW, gU, gb;
+
+    struct Step {
+        Vec x, hp, Z, R, A, H, ah;
+    };
+    std::vector<Step> cache;
+
+    GRU(int nin, int units, bool returnSeq, Rng& r)
+        : n(nin), u(units), g(3 * units), rs(returnSeq ? 1 : 0),
+          W(glorot(nin, 3 * units, r)), U(orthRows(units, 3 * units, r)), b(3 * units, 0.0),
+          gW(size_t(nin) * 3 * units, 0.0), gU(size_t(units) * 3 * units, 0.0), gb(3 * units, 0.0) {}
+
+    Seq forward(const Seq& xs, bool) override {
+        int T = int(xs.size());
+        Vec z(g), hp(u, 0.0);
+        cache.assign(T, Step());
+        Seq out;
+        for (int t = 0; t < T; t++) {
+            const Vec& x = xs[t];
+            z = b;
+            for (int i = 0; i < n; i++) {
+                double xi = x[i];
+                if (xi == 0.0) continue;
+                const double* w = &W[size_t(i) * g];
+                for (int k = 0; k < g; k++) z[k] += xi * w[k];
+            }
+            for (int k = 0; k < u; k++) {                 // 更新门 / 重置门：h · U
+                double hk = hp[k];
+                if (hk == 0.0) continue;
+                const double* wv = &U[size_t(k) * g];
+                for (int q = 0; q < 2 * u; q++) z[q] += hk * wv[q];
+            }
+            Vec Z(u), R(u), H(u), A(u), h(u), ah(g, 0.0);
+            for (int k = 0; k < u; k++) {                 // ah = U_h · h（仅候选门需要，反传复用）
+                double hk = hp[k];
+                const double* wv = &U[size_t(k) * g];
+                for (int q = 2 * u; q < g; q++) ah[q] += hk * wv[q];
+            }
+            for (int j = 0; j < u; j++) {
+                double zj = sig(z[j]), rj = sig(z[u + j]);
+                double a = z[2 * u + j] + rj * ah[2 * u + j], hh = std::tanh(a);
+                Z[j] = zj; R[j] = rj; A[j] = a; H[j] = hh;
+                h[j] = (1.0 - zj) * hp[j] + zj * hh;
+            }
+            Step s;
+            s.x = x; s.hp = hp; s.Z = Z; s.R = R; s.A = A; s.H = H; s.ah = ah;
+            cache[t] = std::move(s);
+            hp = h;
+            if (rs) out.push_back(h);
+        }
+        if (!rs) out.push_back(hp);
+        return out;
+    }
+
+    Seq backward(const Seq& dh) override {
+        int T = int(cache.size());
+        Vec dhp(u, 0.0);
+        Seq dx(T);
+        for (int t = T - 1; t >= 0; t--) {
+            const Step& s = cache[t];
+            Vec gz(u, 0.0), gr(u, 0.0), ga(u, 0.0), dhPrev(u, 0.0);
+            for (int j = 0; j < u; j++) {
+                double dht = rs ? (t < int(dh.size()) ? dh[t][j] : 0.0)
+                                : (t == T - 1 ? dh[0][j] : 0.0);
+                double dhj = dht + dhp[j];
+                double dhh = dhj * s.Z[j];                        // h = (1−z)·h⁻ + z·h̃
+                double da = dhh * (1.0 - s.H[j] * s.H[j]);        // h̃ = tanh(a)
+                gz[j] = dhj * (s.H[j] - s.hp[j]) * s.Z[j] * (1.0 - s.Z[j]);
+                gr[j] = da * s.ah[2 * u + j] * s.R[j] * (1.0 - s.R[j]);
+                ga[j] = da;
+                dhPrev[j] += dhj * (1.0 - s.Z[j]);                // 恒等通路
+            }
+            // dz 为各门预激活的直接梯度；dr 为回传到上一时刻与 recurrent 权重的梯度
+            Vec dz(g, 0.0), dr(g, 0.0);
+            for (int j = 0; j < u; j++) {
+                dz[j] = gz[j]; dz[u + j] = gr[j]; dz[2 * u + j] = ga[j];
+                dr[j] = gz[j]; dr[u + j] = gr[j]; dr[2 * u + j] = ga[j] * s.R[j];
+            }
+            for (int k = 0; k < u; k++) {
+                double hk = s.hp[k];
+                double* gu = &gU[size_t(k) * g];
+                double acc = 0.0;
+                for (int q = 0; q < g; q++) { gu[q] += hk * dr[q]; acc += U[size_t(k) * g + q] * dr[q]; }
+                dhPrev[k] += acc;
+            }
+            Vec dxi(n, 0.0);
+            for (int i = 0; i < n; i++) {
+                double xi = s.x[i];
+                double* gw = &gW[size_t(i) * g];
+                double acc = 0.0;
+                for (int k = 0; k < g; k++) { gw[k] += xi * dz[k]; acc += W[size_t(i) * g + k] * dz[k]; }
+                dxi[i] = acc;
+            }
+            for (int k = 0; k < g; k++) gb[k] += dz[k];
+            dx[t] = dxi;
+            dhp = dhPrev;
+        }
+        return dx;
+    }
+
+    std::vector<Param> params() override { return {{&W, &gW}, {&U, &gU}, {&b, &gb}}; }
+};
+
+// 一维卷积：'same' 填充（左 pad = k/2），ReLU 激活
+struct Conv1D : Layer {
+    int c, f, k;
+    Vec W, b, gW, gb;
+    Seq xs;
+    Seq mask;                                          // 1 = 激活通过，0 = 被 ReLU 截断
+
+    Conv1D(int inCh, int filters, int kk, Rng& r)
+        : c(inCh), f(filters), k(kk), W(glorot(kk * inCh, filters, r)), b(filters, 0.0),
+          gW(size_t(kk) * inCh * filters, 0.0), gb(filters, 0.0) {}
+
+    Seq forward(const Seq& x, bool) override {
+        xs = x;
+        int T = int(x.size()), pad = k >> 1;
+        Seq y(T, Vec(f, 0.0));
+        mask.assign(T, Vec(f, 1.0));
+        for (int t = 0; t < T; t++) {
+            y[t] = b;
+            for (int kk = 0; kk < k; kk++) {
+                int idx = t + kk - pad;
+                if (idx < 0 || idx >= T) continue;
+                const Vec& xx = x[idx];
+                for (int ci = 0; ci < c; ci++) {
+                    double xv = xx[ci];
+                    if (xv == 0.0) continue;
+                    const double* w = &W[(size_t(kk) * c + ci) * f];
+                    for (int j = 0; j < f; j++) y[t][j] += xv * w[j];
+                }
+            }
+            for (int j = 0; j < f; j++)
+                if (y[t][j] < 0.0) { y[t][j] = 0.0; mask[t][j] = 0.0; }
+        }
+        return y;
+    }
+
+    Seq backward(const Seq& dy) override {
+        int T = int(xs.size()), pad = k >> 1;
+        Seq dx(T, Vec(c, 0.0));
+        for (int t = 0; t < T; t++) {
+            Vec d(f, 0.0);
+            for (int j = 0; j < f; j++) {
+                d[j] = mask[t][j] ? dy[t][j] : 0.0;
+                gb[j] += d[j];
+            }
+            for (int kk = 0; kk < k; kk++) {
+                int idx = t + kk - pad;
+                if (idx < 0 || idx >= T) continue;
+                const Vec& xx = xs[idx];
+                for (int ci = 0; ci < c; ci++) {
+                    double* gw = &gW[(size_t(kk) * c + ci) * f];
+                    double acc = 0.0;
+                    for (int j = 0; j < f; j++) { gw[j] += xx[ci] * d[j]; acc += W[(size_t(kk) * c + ci) * f + j] * d[j]; }
+                    dx[idx][ci] += acc;
+                }
+            }
+        }
+        return dx;
+    }
+
+    std::vector<Param> params() override { return {{&W, &gW}, {&b, &gb}}; }
+};
+
+// 一维最大池化：默认池化窗 2
+struct MaxPool1D : Layer {
+    int p, f = 0;
+    Seq in;
+    std::vector<Vec> idx;                              // 记录每个输出通道取的是窗内第几个点
+
+    explicit MaxPool1D(int pool = 2) : p(pool) {}
+
+    Seq forward(const Seq& x, bool) override {
+        int T = x.empty() ? 0 : int(x.size()) / p;
+        f = x.empty() ? 0 : int(x[0].size());
+        idx.assign(T, Vec(f, 0.0));
+        Seq y(T, Vec(f, 0.0));
+        for (int t = 0; t < T; t++) {
+            for (int j = 0; j < f; j++) {
+                double best = x[t * p][j];
+                int bi = 0;
+                for (int i = 1; i < p; i++)
+                    if (x[t * p + i][j] > best) { best = x[t * p + i][j]; bi = i; }
+                y[t][j] = best;
+                idx[t][j] = double(bi);
+            }
+        }
+        in = x;
+        return y;
+    }
+
+    Seq backward(const Seq& dy) override {
+        Seq dx(in.size(), Vec(f, 0.0));
+        for (int t = 0; t < int(dy.size()); t++)
+            for (int j = 0; j < f; j++)
+                dx[t * p + int(idx[t][j])][j] += dy[t][j];
+        return dx;
+    }
+};
+
+// 并行分支：各分支处理同一输入，逐时刻拼接输出通道（多尺度卷积）
+struct Para : Layer {
+    std::vector<std::unique_ptr<Layer>> br;
+    std::vector<int> off;
+
+    explicit Para(std::vector<std::unique_ptr<Layer>> bs) : br(std::move(bs)) {}
+
+    Seq forward(const Seq& x, bool tr) override {
+        std::vector<Seq> outs;
+        off.assign(1, 0);
+        for (auto& b : br) {
+            outs.push_back(b->forward(x, tr));
+            off.push_back(off.back() + int(outs.back().front().size()));
+        }
+        int F = off.back(), T = int(x.size());
+        Seq y(T, Vec(F, 0.0));
+        for (size_t i = 0; i < outs.size(); i++)
+            for (int t = 0; t < T; t++)
+                for (int j = 0; j < int(outs[i][t].size()); j++) y[t][off[i] + j] = outs[i][t][j];
+        return y;
+    }
+
+    Seq backward(const Seq& dy) override {
+        // 各分支输入同源，梯度要向同一输入累加
+        int F = dy.empty() ? 0 : int(dy[0].size());
+        Seq dx(dy.size(), Vec(F, 0.0));
+        for (size_t i = 0; i < br.size(); i++) {
+            Seq sub(dy.size());
+            for (size_t t = 0; t < dy.size(); t++)
+                sub[t] = Vec(dy[t].begin() + off[i], dy[t].begin() + off[i + 1]);
+            Seq d = br[i]->backward(sub);
+            for (size_t t = 0; t < d.size(); t++)
+                for (size_t c = 0; c < d[t].size(); c++) dx[t][c] += d[t][c];
+        }
+        return dx;
+    }
+
+    std::vector<Param> params() override {
+        std::vector<Param> out;
+        for (auto& b : br)
+            for (auto& p : b->params()) out.push_back(p);
+        return out;
+    }
+};
+
+// 顺序容器：按层堆叠
+struct Sequential : Layer {
+    std::vector<std::unique_ptr<Layer>> layers;
+
+    explicit Sequential(std::vector<std::unique_ptr<Layer>> ls) : layers(std::move(ls)) {}
+
+    Seq forward(const Seq& x, bool training) override {
+        Seq a = x;
+        for (auto& l : layers) a = l->forward(a, training);
+        return a;
+    }
+
+    Seq backward(const Seq& dy) override {
+        Seq d = dy;
+        for (int i = int(layers.size()) - 1; i >= 0; i--) d = layers[i]->backward(d);
+        return d;
+    }
+
+    std::vector<Param> params() override {
+        std::vector<Param> out;
+        for (auto& l : layers)
+            for (auto& p : l->params()) out.push_back(p);
+        return out;
+    }
+
+    void zeroGrads() {
+        for (auto& p : params()) std::fill(p.g->begin(), p.g->end(), 0.0);
+    }
+    long count() {
+        long s = 0;
+        for (auto& p : params()) s += long(p.w->size());
+        return s;
+    }
+    std::vector<Vec> snapshot() {
+        std::vector<Vec> s;
+        for (auto& p : params()) s.push_back(*p.w);
+        return s;
+    }
+    void restore(const std::vector<Vec>& s) {
+        auto ps = params();
+        for (size_t i = 0; i < ps.size(); i++) *ps[i].w = s[i];
+    }
+};
+
+// -----------------------------------------------------------------------------
+// 三、Adam 优化器（β1=0.9, β2=0.999, ε=1e-7）
+// -----------------------------------------------------------------------------
+
+struct Adam {
+    std::vector<Param> p;
+    double lr, b1, b2, eps;
+    long t = 0;
+    std::vector<Vec> m, v;
+
+    Adam(const std::vector<Param>& ps, double learningRate = 1e-3,
+         double beta1 = 0.9, double beta2 = 0.999, double e = 1e-7)
+        : p(ps), lr(learningRate), b1(beta1), b2(beta2), eps(e) {
+        for (auto& pr : p) {
+            m.push_back(Vec(pr.w->size(), 0.0));
+            v.push_back(Vec(pr.w->size(), 0.0));
+        }
+    }
+
+    // scale：本批实际样本数，梯度按批内样本数取平均
+    void step(double scale = 1.0) {
+        ++t;
+        double bc1 = 1.0 - std::pow(b1, double(t)), bc2 = 1.0 - std::pow(b2, double(t));
+        if (scale < 1.0) scale = 1.0;
+        for (size_t i = 0; i < p.size(); i++) {
+            Vec& w = *p[i].w;
+            Vec& g = *p[i].g;
+            for (size_t k = 0; k < w.size(); k++) {
+                double gk = g[k] / scale;
+                m[i][k] = b1 * m[i][k] + (1.0 - b1) * gk;
+                v[i][k] = b2 * v[i][k] + (1.0 - b2) * gk * gk;
+                w[k] -= lr * (m[i][k] / bc1) / (std::sqrt(v[i][k] / bc2) + eps);
+            }
+        }
+    }
+};
+// -----------------------------------------------------------------------------
+// 四、训练流程：小批量 + 早停 + 最优权重复位（对应 Keras 的 EarlyStopping
+//     restore_best_weights=true；验证损失默认取独立验证集）
+// -----------------------------------------------------------------------------
+
+struct TrainOpts {
+    int epochs = 60, batch = 32, patience = 10, maxPerEpoch = 0;
+    double lr = 1e-3, valSplit = 0.1;
+    uint32_t seed = 7;
+    const Dataset* valX = nullptr;                   // 独立验证集（三集协议）
+    const Vec* valY = nullptr;                       // 为空时退化为训练窗口尾部切分
+    std::function<bool(int, double, double)> onEpoch;  // 返回 false 可提前中止
+};
+
+struct TrainResult {
+    Vec loss, valLoss;
+    int epochs = 0, bestEpoch = 0;
+    double bestVal = 0.0;
+};
+
+// net：待训练网络；X / Y：训练窗口与目标；o：训练参数
+inline TrainResult trainNet(Sequential& net, const Dataset& X, const Vec& Y, const TrainOpts& o) {
+    std::vector<int> trIdx, vaIdx;
+    const bool ext = (o.valX && !o.valX->empty() && o.valY);
+    if (ext) {
+        for (int i = 0; i < int(X.size()); i++) trIdx.push_back(i);
+        for (int i = 0; i < int(o.valX->size()); i++) vaIdx.push_back(i);
+    } else {
+        int nVal = std::max(1, int(std::floor(double(X.size()) * o.valSplit)));
+        for (int i = 0; i < int(X.size()) - nVal; i++) trIdx.push_back(i);
+        for (int i = int(X.size()) - nVal; i < int(X.size()); i++) vaIdx.push_back(i);
+    }
+    if (trIdx.empty() || vaIdx.empty()) return TrainResult{};
+
+    auto valLossAt = [&](int i) {
+        double diff = ext ? (net.forward((*o.valX)[size_t(i)], false)[0][0] - (*o.valY)[size_t(i)])
+                          : (net.forward(X[size_t(vaIdx[i])], false)[0][0] - Y[size_t(vaIdx[i])]);
+        return diff * diff;
+    };
+
+    Adam opt(net.params(), o.lr);
+    TrainResult res;
+    Rng r(o.seed ? o.seed : 7u);
+    double best = std::numeric_limits<double>::infinity();
+    auto bestSnap = net.snapshot();
+    int bestEpoch = 0, wait = 0, stopEpoch = o.epochs;
+
+    for (int ep = 1; ep <= o.epochs; ep++) {
+        // 每轮抽样：窗口数超过上限时随机抽取等量窗口，使训练耗时与数据量解耦
+        std::vector<int> idxEp = trIdx;
+        if (o.maxPerEpoch > 0 && int(idxEp.size()) > o.maxPerEpoch) {
+            for (int i = int(idxEp.size()) - 1; i > 0; i--)
+                std::swap(idxEp[size_t(i)], idxEp[size_t(r.next() * double(i + 1))]);
+            idxEp.resize(size_t(o.maxPerEpoch));
+        }
+        int m = int(idxEp.size());
+        double tot = 0.0;
+        for (int b = 0; b < m; b += o.batch) {
+            net.zeroGrads();
+            int end = std::min(m, b + o.batch);
+            for (int i = b; i < end; i++) {
+                int k = idxEp[size_t(i)];
+                double p = net.forward(X[size_t(k)], true)[0][0];   // 单输出：MSE 损失
+                double e = p - Y[size_t(k)];
+                tot += e * e;
+                net.backward(Seq{Vec{2.0 * e}});                    // dL/dy = 2(y − ŷ)
+            }
+            opt.step(double(end - b));
+        }
+        double vtot = 0.0;
+        for (size_t i = 0; i < vaIdx.size(); i++) vtot += valLossAt(int(i));
+
+        double tr = tot / double(m), vl = vtot / double(vaIdx.size());
+        res.loss.push_back(tr);
+        res.valLoss.push_back(vl);
+
+        if (vl < best - 1e-9) {                       // 验证损失刷新 → 记检查点
+            best = vl;
+            bestSnap = net.snapshot();
+            bestEpoch = ep;
+            wait = 0;
+        } else if (++wait >= o.patience) {            // 连续 patience 轮无改善 → 早停
+            stopEpoch = ep;
+            break;
+        }
+        if (o.onEpoch && !o.onEpoch(ep, tr, vl)) { stopEpoch = ep; break; }
+    }
+    net.restore(bestSnap);                            // 回滚到最优检查点
+    res.epochs = stopEpoch;
+    res.bestEpoch = bestEpoch;
+    res.bestVal = best;
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// 五、ARIMA：差分 / 还原、条件最小二乘（Hannan–Rissanen 迭代）、AIC 定阶
+// -----------------------------------------------------------------------------
+
+inline Vec diffSeq(const Vec& a, int d) {
+    Vec s = a;
+    for (int k = 0; k < d; k++) {
+        Vec o(s.size() > 1 ? s.size() - 1 : 0, 0.0);
+        for (size_t i = 0; i < o.size(); i++) o[i] = s[i + 1] - s[i];
+        s.swap(o);
+    }
+    return s;
+}
+
+// 把差分序列还原到水平量纲（base = 原序列末尾 d 个值）
+inline Vec integrateSeq(const Vec& base, const Vec& diffs, int d) {
+    Vec s = diffs;
+    for (int k = 0; k < d; k++) {
+        Vec o(s.size() + 1, 0.0);
+        double b = base[base.size() - 1 - size_t(k)];
+        o[0] = b;
+        for (size_t i = 0; i < s.size(); i++) o[i + 1] = o[i] + s[i];
+        s.swap(o);
+    }
+    return s;
+}
+
+// 最小二乘：法方程 + 高斯消元（部分主元），带微小岭项保证可解
+inline Vec ols(const std::vector<Vec>& X, const Vec& y, double lam = 1e-8) {
+    int n = int(X.size()), m = int(X[0].size());
+    std::vector<Vec> A(size_t(m), Vec(size_t(m), 0.0));
+    Vec b(size_t(m), 0.0);
+    for (int r = 0; r < n; r++) {
+        const Vec& xr = X[size_t(r)];
+        for (int i = 0; i < m; i++) {
+            b[size_t(i)] += xr[size_t(i)] * y[size_t(r)];
+            for (int j = i; j < m; j++) A[size_t(i)][size_t(j)] += xr[size_t(i)] * xr[size_t(j)];
+        }
+    }
+    for (int i = 0; i < m; i++) {
+        A[size_t(i)][size_t(i)] += lam;
+        for (int j = 0; j < i; j++) A[size_t(i)][size_t(j)] = A[size_t(j)][size_t(i)];
+    }
+    for (int c = 0; c < m; c++) {
+        int p = c;
+        for (int r = c + 1; r < m; r++)
+            if (std::fabs(A[size_t(r)][size_t(c)]) > std::fabs(A[size_t(p)][size_t(c)])) p = r;
+        if (std::fabs(A[size_t(p)][size_t(c)]) < 1e-14) continue;   // 奇异列：跳过
+        std::swap(A[size_t(c)], A[size_t(p)]);
+        std::swap(b[size_t(c)], b[size_t(p)]);
+        for (int r = c + 1; r < m; r++) {
+            double f = A[size_t(r)][size_t(c)] / A[size_t(c)][size_t(c)];
+            if (f == 0.0) continue;
+            b[size_t(r)] -= f * b[size_t(c)];
+            for (int k = c; k < m; k++) A[size_t(r)][size_t(k)] -= f * A[size_t(c)][size_t(k)];
+        }
+    }
+    Vec w(size_t(m), 0.0);
+    for (int r = m - 1; r >= 0; r--) {
+        double s = b[size_t(r)];
+        for (int k = r + 1; k < m; k++) s -= A[size_t(r)][size_t(k)] * w[size_t(k)];
+        w[size_t(r)] = std::fabs(A[size_t(r)][size_t(r)]) > 1e-14 ? s / A[size_t(r)][size_t(r)] : 0.0;
+    }
+    return w;
+}
+
+struct Arima {
+    int p = 0, d = 0, q = 0;
+    double c = 0.0, sigma2 = 0.0, aic = 0.0;
+    Vec phi, theta;
+};
+
+// ARMA(p,q) + 常数：以「滞后残差线性回归」迭代估计（条件最小二乘）
+inline bool fitARMA(const Vec& w, int p, int q, Arima& out) {
+    int start = p + q + 1, n = int(w.size()) - start;
+    if (n < 8) return false;
+    Vec theta, resid(w.size(), 0.0);
+    for (int it = 0; it < 8; it++) {
+        std::vector<Vec> X;
+        Vec y;
+        X.reserve(size_t(n));
+        y.reserve(size_t(n));
+        for (int t = start; t < int(w.size()); t++) {
+            Vec row(1, 1.0);
+            for (int i = 1; i <= p; i++) row.push_back(w[size_t(t - i)]);
+            for (int j = 1; j <= q; j++) row.push_back(t - j >= 0 ? resid[size_t(t - j)] : 0.0);
+            X.push_back(row);
+            y.push_back(w[size_t(t)]);
+        }
+        theta = ols(X, y, 1e-8);
+        resid.assign(w.size(), 0.0);
+        for (int t = start; t < int(w.size()); t++) {
+            double s = theta[0];
+            for (int i = 1; i <= p; i++) s += theta[size_t(i)] * w[size_t(t - i)];
+            for (int j = 1; j <= q; j++) s += theta[size_t(p + j)] * (t - j >= 0 ? resid[size_t(t - j)] : 0.0);
+            resid[size_t(t)] = w[size_t(t)] - s;
+        }
+    }
+    double s2 = 0.0;
+    for (int t = start; t < int(w.size()); t++) s2 += resid[size_t(t)] * resid[size_t(t)];
+    double sig2 = s2 / double(n);
+    out.p = p;
+    out.q = q;
+    out.c = theta[0];
+    out.phi.assign(theta.begin() + 1, theta.begin() + 1 + p);
+    out.theta.assign(theta.begin() + 1 + p, theta.end());
+    out.sigma2 = sig2;
+    out.aic = double(n) * std::log(sig2 + 1e-12) + 2.0 * (p + q + 1);
+    return true;
+}
+
+// 组合搜索 (p,d,q)，取 AIC 最小者；p+q ≤ 4，d ∈ [0,1]
+inline bool arimaFit(const Vec& y, Arima& best, int maxP = 3, int maxD = 1, int maxQ = 3) {
+    bool found = false;
+    Arima m;
+    for (int d = 0; d <= maxD; d++) {
+        Vec w = diffSeq(y, d);
+        for (int p = 0; p <= maxP; p++)
+            for (int q = 0; q <= maxQ; q++) {
+                if (p + q > 4) continue;
+                Arima cur;
+                if (!fitARMA(w, p, q, cur)) continue;
+                cur.d = d;
+                if (!found || cur.aic < best.aic) { best = cur; found = true; }
+            }
+    }
+    return found;
+}
+
+inline double binomCoef(int n, int k) {
+    if (k < 0 || k > n) return 0.0;
+    double r = 1.0;
+    for (int i = 1; i <= k; i++) r = r * double(n - k + i) / double(i);
+    return r;
+}
+
+// 对整段序列做一步预测（用真实滞后值与递推残差），返回与 y 等长的预测
+inline Vec arimaApply(const Arima& m, const Vec& y) {
+    int n = int(y.size()), d = m.d;
+    Vec w = diffSeq(y, d), resid(w.size(), 0.0), out(size_t(n), 0.0);
+    int start = m.p + m.q + 1;
+    for (int t = 0; t < start + d && t < n; t++)                 // 热身段：持续性兜底
+        out[size_t(t)] = t ? y[size_t(t - 1)] : y[0];
+    for (int t = start; t < int(w.size()); t++) {
+        double s = m.c;
+        for (int i = 1; i <= m.p; i++) s += m.phi[size_t(i - 1)] * w[size_t(t - i)];
+        for (int j = 1; j <= m.q; j++) s += m.theta[size_t(j - 1)] * resid[size_t(t - j)];
+        resid[size_t(t)] = w[size_t(t)] - s;
+        int T = t + d;
+        double v = s;
+        for (int k = 1; k <= d; k++)                             // 差分还原到水平
+            v += (k % 2 ? 1.0 : -1.0) * binomCoef(d, k) * y[size_t(T - k)];
+        if (T < n) out[size_t(T)] = v;
+    }
+    return out;
+}
+
+// 多步滚动预测：已知区间残差递推，未来区间残差取 0，返回 H 个水平值
+inline Vec arimaRoll(const Arima& m, const Vec& y, int H) {
+    Vec w = diffSeq(y, m.d), hist = w, res(w.size(), 0.0);
+    int start = m.p + m.q + 1;
+    for (int t = start; t < int(w.size()); t++) {
+        double s = m.c;
+        for (int i = 1; i <= m.p; i++) s += m.phi[size_t(i - 1)] * w[size_t(t - i)];
+        for (int j = 1; j <= m.q; j++) s += m.theta[size_t(j - 1)] * res[size_t(t - j)];
+        res[size_t(t)] = w[size_t(t)] - s;
+    }
+    Vec preds;
+    preds.reserve(size_t(H));
+    for (int h = 1; h <= H; h++) {
+        int t = int(hist.size());
+        double s = m.c;
+        for (int i = 1; i <= m.p; i++) s += m.phi[size_t(i - 1)] * hist[size_t(t - i)];
+        for (int j = 1; j <= m.q; j++) {
+            int k = t - j;
+            if (k >= 0 && k < int(res.size())) s += m.theta[size_t(j - 1)] * res[size_t(k)];
+        }
+        hist.push_back(s);
+        preds.push_back(s);
+    }
+    int d = std::min(m.d, int(y.size()));
+    Vec base(y.end() - d, y.end());
+    Vec full = integrateSeq(base, preds, m.d);
+    return Vec(full.begin() + m.d, full.end());
+}
+
+// -----------------------------------------------------------------------------
+// 六、WOA 鲸鱼优化：包围猎物 / 随机探索 / 螺旋气泡网
+// -----------------------------------------------------------------------------
+
+struct WOA {
+    Vec lb, ub, best, curve;
+    int dim, n, iters;
+    double bestF = std::numeric_limits<double>::infinity();
+    std::function<double(const Vec&)> fitness;
+    Rng r;
+
+    WOA(const Vec& l, const Vec& u, std::function<double(const Vec&)> f,
+        int whales = 3, int maxIter = 3, uint32_t seed = 42)
+        : lb(l), ub(u), dim(int(l.size())), n(whales), iters(maxIter),
+          fitness(std::move(f)), r(seed) {}
+
+    void run(const std::function<void(int, double, const Vec&)>& onIter = nullptr) {
+        std::vector<Vec> popX;
+        popX.resize(size_t(n));
+        Vec popF(size_t(n), 0.0);
+        for (int i = 0; i < n; i++) {                       // 初始化鲸群并评价
+            Vec x(size_t(dim), 0.0);
+            for (int k = 0; k < dim; k++) x[size_t(k)] = lb[size_t(k)] + r.next() * (ub[size_t(k)] - lb[size_t(k)]);
+            double f = fitness(x);
+            popX[size_t(i)] = x;
+            popF[size_t(i)] = f;
+            if (f < bestF) { bestF = f; best = x; }
+        }
+        for (int it = 0; it < iters; it++) {
+            double a = 2.0 - double(it) * (2.0 / double(iters));   // 收缩因子线性递减 2 → 0
+            for (int i = 0; i < n; i++) {
+                Vec A(size_t(dim), 0.0), C(size_t(dim), 0.0);
+                for (int k = 0; k < dim; k++) {
+                    A[size_t(k)] = 2.0 * a * r.next() - a;
+                    C[size_t(k)] = 2.0 * r.next();
+                }
+                double l = r.next() * 2.0 - 1.0;                    // 螺旋系数 ∈ [-1, 1]
+                Vec x(size_t(dim), 0.0);
+                if (r.next() < 0.5) {
+                    if (std::fabs(A[0]) < 1.0) {                    // 包围猎物
+                        for (int k = 0; k < dim; k++)
+                            x[size_t(k)] = best[size_t(k)] - A[size_t(k)] *
+                                           std::fabs(C[size_t(k)] * best[size_t(k)] - popX[size_t(i)][size_t(k)]);
+                    } else {                                        // 随机搜索（全局探索）
+                        int mateIdx = std::min(n - 1, int(r.next() * double(n)));
+                        const Vec& mate = popX[size_t(mateIdx)];
+                        for (int k = 0; k < dim; k++)
+                            x[size_t(k)] = mate[size_t(k)] - A[size_t(k)] *
+                                           std::fabs(C[size_t(k)] * mate[size_t(k)] - popX[size_t(i)][size_t(k)]);
+                    }
+                } else {                                            // 螺旋气泡网（b = 1）
+                    for (int k = 0; k < dim; k++) {
+                        double dd = std::fabs(best[size_t(k)] - popX[size_t(i)][size_t(k)]);
+                        x[size_t(k)] = dd * std::exp(l) * std::cos(2.0 * PI * l) + best[size_t(k)];
+                    }
+                }
+                for (int k = 0; k < dim; k++)                       // 越界截断
+                    x[size_t(k)] = std::min(ub[size_t(k)], std::max(lb[size_t(k)], x[size_t(k)]));
+                double f = fitness(x);
+                if (f < popF[size_t(i)]) { popX[size_t(i)] = x; popF[size_t(i)] = f; }
+                if (f < bestF) { bestF = f; best = x; }
+            }
+            curve.push_back(bestF);
+            if (onIter) onIter(it + 1, bestF, best);
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
+// 七、多传感器线性自回归（岭回归闭式解）
+// -----------------------------------------------------------------------------
+
+struct LinModel {
+    Vec w;
+    int T = 0, F = 0;
+};
+
+inline LinModel fitARLinear(const Dataset& X, const Vec& Y, double lam = 1e-3) {
+    LinModel m;
+    if (X.empty() || X[0].empty()) return m;
+    int T = int(X[0].size()), F = int(X[0][0].size());
+    std::vector<Vec> rows(X.size());
+    for (size_t i = 0; i < X.size(); i++) {
+        rows[i].assign(1, 1.0);
+        rows[i].reserve(size_t(1 + T * F));
+        for (int t = 0; t < T; t++)
+            for (int c = 0; c < F; c++) rows[i].push_back(X[i][size_t(t)][size_t(c)]);
+    }
+    m.w = ols(rows, Y, lam);
+    m.T = T;
+    m.F = F;
+    return m;
+}
+
+inline Vec predictARLinear(const LinModel& m, const Dataset& X) {
+    Vec out(X.size(), 0.0);
+    for (size_t i = 0; i < X.size(); i++) {
+        double s = m.w.empty() ? 0.0 : m.w[0];
+        size_t k = 1;
+        for (const Vec& step : X[i])
+            for (double v : step) s += (k < m.w.size() ? m.w[k] : 0.0) * v, k++;
+        out[i] = s;
+    }
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// 八、单通道滑动窗口样本（最小可用数据准备）
+// -----------------------------------------------------------------------------
+
+constexpr int LB = 24;                               // 回看窗口：24 步 × 10 分钟 = 4 小时
+
+inline void makeWindows(const Vec& series, int L, int from, int to, Dataset& X, Vec& Y) {
+    for (int t = std::max(L, from); t < to; t++) {
+        Seq w;
+        w.resize(size_t(L));
+        for (int k = 0; k < L; k++) w[size_t(k)] = Vec{series[size_t(t - L + k)]};   // 单通道 → 1 维向量
+        X.push_back(std::move(w));
+        Y.push_back(series[size_t(t)]);
+    }
+}
+// -----------------------------------------------------------------------------
+// 九、模型规格表与网络结构（对应原 python/01~07 的七种模型 + 两个候选）
+// -----------------------------------------------------------------------------
+
+struct SensorDef {
+    const char* key;
+    const char* name;
+    const char* unit;
+    double lo, hi;
+};
+
+inline const std::vector<SensorDef>& sensors() {
+    static const std::vector<SensorDef> S = {
+        {"do", "溶解氧", "mg/L", 0.1, 20.0},
+        {"temp", "水温", "℃", 0.0, 45.0},
+        {"ec", "电导率", "µS/cm", 1.0, 20000.0},
+        {"turb", "浊度", "NTU", 0.0, 4000.0},
+        {"ph", "pH", "", 0.0, 14.0}};
+    return S;
+}
+
+// kind：arima = 纯统计；nn = 纯神经网络（学一阶增量）；
+//       hybrid = ARIMA 线性项 + 多传感器线性旁路 + 网络修正非线性残差；
+//       linear = 多传感器线性自回归（岭回归闭式解，无迭代训练）
+struct Spec {
+    std::string key, name, cat, kind, arch, structText, woaKind;
+    Hp hp;
+};
+
+inline const std::vector<std::string>& modelKeys() {
+    static const std::vector<std::string> K = {
+        "ARIMA", "LSTM", "CNN-LSTM", "ARIMA-LSTM", "ARIMA-CNN-LSTM",
+        "ARIMA-WOA-LSTM", "ARIMA-WOA-CNN-LSTM", "MS-GRU", "MS-LR"};
+    return K;
+}
+
+inline const std::map<std::string, Spec>& specs() {
+    static const std::map<std::string, Spec> M = {
+        {"ARIMA", {"ARIMA", "ARIMA", "统计基线", "arima", "", "AIC 定阶 ARMA(p,d,q)，CSS 迭代估计", "", {}}},
+        {"LSTM", {"LSTM", "LSTM", "深度基线", "nn", "lstm2",
+                  "LSTM(48)-LSTM(24)-Dropout(0.1)-Dense(1)", "",
+                  {{"n1", 48}, {"n2", 24}, {"dropout", 0.1}, {"batch", 16}}}},
+        {"CNN-LSTM", {"CNN-LSTM", "CNN-LSTM", "深度基线", "nn", "cnn1",
+                      "Conv(32,k2)-Pool(2)-Conv(16,k2)-LSTM(48)-Dense(1)", "",
+                      {{"f1", 32}, {"f2", 16}, {"n1", 48}, {"dropout", 0.1}, {"batch", 16}}}},
+        {"ARIMA-LSTM", {"ARIMA-LSTM", "ARIMA-LSTM", "ARIMA 混合", "hybrid", "lstm2",
+                        "ARIMA 线性项 + 多传感器线性旁路 + LSTM(48)-LSTM(24) 修正非线性残差", "",
+                        {{"n1", 48}, {"n2", 24}, {"dropout", 0.1}, {"batch", 16}}}},
+        {"ARIMA-CNN-LSTM", {"ARIMA-CNN-LSTM", "ARIMA-CNN-LSTM", "ARIMA 混合", "hybrid", "cnn1",
+                            "ARIMA 线性项 + 多传感器线性旁路 + Conv(32)-Conv(16)-LSTM(48) 修正非线性残差", "",
+                            {{"f1", 32}, {"f2", 16}, {"n1", 48}, {"dropout", 0.1}, {"batch", 16}}}},
+        {"ARIMA-WOA-LSTM", {"ARIMA-WOA-LSTM", "ARIMA-WOA-LSTM", "WOA 优化混合", "hybrid", "lstm3",
+                            "ARIMA 线性项 + 多传感器线性旁路 + WOA 寻优 LSTM×3-Dense(1) 修正非线性残差", "lstm",
+                            {{"n1", 48}, {"n2", 48}, {"n3", 24}, {"dropout", 0.1}, {"batch", 16}}}},
+        {"ARIMA-WOA-CNN-LSTM", {"ARIMA-WOA-CNN-LSTM", "ARIMA-WOA-CNN-LSTM", "WOA 优化混合", "hybrid", "cnn2",
+                                "ARIMA 线性项 + 多传感器线性旁路 + WOA 寻优 Conv×2-LSTM×2-Dense(1) 修正非线性残差", "cnn",
+                                {{"f1", 32}, {"f2", 16}, {"n1", 48}, {"n2", 24}, {"dropout", 0.1}, {"batch", 16}}}},
+        // 简约候选：整段窗口 → 下一时刻溶氧增量的岭回归，用于回答「复杂模型是否真的更好」
+        {"MS-LR", {"多传感器线性自回归", "多传感器线性自回归", "简约线性", "linear", "",
+                   "岭回归（λ=1e-2）：24 步 × 全部通道 → 溶氧一阶增量，滚动多步", "", {{"lambda", 1e-2}}}},
+        {"MS-GRU", {"多尺度传感器融合 GRU", "多尺度传感器融合 GRU", "多传感器融合", "hybrid", "msgru",
+                    "ARIMA 线性项 + 多传感器线性旁路 + 多尺度卷积(核 3/7/15)‖GRU(64) 修正非线性残差", "",
+                    {{"f", 16}, {"n1", 64}, {"dropout", 0.05}, {"batch", 16}}}}};
+    return M;
+}
+
+inline double hpv(const Hp& hp, const std::string& k, double def) {
+    auto it = hp.find(k);
+    return it == hp.end() ? def : it->second;
+}
+
+// arch → 网络；F 为每步输入通道数（在岗传感器数 + 时刻节律特征数）
+inline std::unique_ptr<Sequential> buildArch(const std::string& arch, const Hp& hp,
+                                             uint32_t seed, int F) {
+    Rng r(seed);
+    std::vector<std::unique_ptr<Layer>> ls;
+    if (arch == "lstm2") {                                   // 双层 LSTM
+        int n1 = int(hpv(hp, "n1", 48)), n2 = int(hpv(hp, "n2", 24));
+        double dp = hpv(hp, "dropout", 0.1);
+        ls.push_back(std::make_unique<LSTM>(F, n1, true, r));
+        ls.push_back(std::make_unique<LSTM>(n1, n2, false, r));
+        ls.push_back(std::make_unique<Dropout>(dp, r));
+        ls.push_back(std::make_unique<Dense>(n2, 1, r));
+    } else if (arch == "lstm3") {                            // 三层 LSTM
+        int n1 = int(hpv(hp, "n1", 48)), n2 = int(hpv(hp, "n2", 48)), n3 = int(hpv(hp, "n3", 24));
+        double dp = hpv(hp, "dropout", 0.1);
+        ls.push_back(std::make_unique<LSTM>(F, n1, true, r));
+        ls.push_back(std::make_unique<LSTM>(n1, n2, true, r));
+        ls.push_back(std::make_unique<LSTM>(n2, n3, false, r));
+        ls.push_back(std::make_unique<Dropout>(dp, r));
+        ls.push_back(std::make_unique<Dense>(n3, 1, r));
+    } else if (arch == "cnn1") {                             // 两段卷积 + LSTM
+        int f1 = int(hpv(hp, "f1", 32)), f2 = int(hpv(hp, "f2", 16)), n1 = int(hpv(hp, "n1", 48));
+        double dp = hpv(hp, "dropout", 0.1);
+        ls.push_back(std::make_unique<Conv1D>(F, f1, 2, r));
+        ls.push_back(std::make_unique<MaxPool1D>(2));
+        ls.push_back(std::make_unique<Conv1D>(f1, f2, 2, r));
+        ls.push_back(std::make_unique<LSTM>(f2, n1, false, r));
+        ls.push_back(std::make_unique<Dropout>(dp, r));
+        ls.push_back(std::make_unique<Dense>(n1, 1, r));
+    } else if (arch == "cnn2") {                             // 卷积 + 双层 LSTM
+        int f1 = int(hpv(hp, "f1", 32)), f2 = int(hpv(hp, "f2", 16));
+        int n1 = int(hpv(hp, "n1", 48)), n2 = int(hpv(hp, "n2", 24));
+        double dp = hpv(hp, "dropout", 0.1);
+        ls.push_back(std::make_unique<Conv1D>(F, f1, 2, r));
+        ls.push_back(std::make_unique<MaxPool1D>(2));
+        ls.push_back(std::make_unique<Conv1D>(f1, f2, 2, r));
+        ls.push_back(std::make_unique<LSTM>(f2, n1, true, r));
+        ls.push_back(std::make_unique<LSTM>(n1, n2, false, r));
+        ls.push_back(std::make_unique<Dropout>(dp, r));
+        ls.push_back(std::make_unique<Dense>(n2, 1, r));
+    } else {                                                 // msgru：多尺度卷积 ‖ GRU
+        int f = int(hpv(hp, "f", 16)), n1 = int(hpv(hp, "n1", 64));
+        double dp = hpv(hp, "dropout", 0.05);
+        std::vector<std::unique_ptr<Layer>> br;
+        br.push_back(std::make_unique<Conv1D>(F, f, 3, r));    // 30 分钟感受野
+        br.push_back(std::make_unique<Conv1D>(F, f, 7, r));    // 70 分钟
+        br.push_back(std::make_unique<Conv1D>(F, f, 15, r));   // 150 分钟
+        ls.push_back(std::make_unique<Para>(std::move(br)));
+        ls.push_back(std::make_unique<GRU>(3 * f, n1, false, r));
+        ls.push_back(std::make_unique<Dropout>(dp, r));
+        ls.push_back(std::make_unique<Dense>(n1, 1, r));
+    }
+    return std::make_unique<Sequential>(std::move(ls));
+}
+
+// WOA 搜索空间：LSTM [n1,n2,n3,dropout,batch]；CNN [f1,f2,n1,n2,dropout,batch]
+struct HpSpace {
+    Vec lb, ub;
+    std::function<Hp(const Vec&)> decode;
+};
+
+inline int roundInt(double v, int lo, int hi) { return std::min(hi, std::max(lo, int(std::llround(v)))); }
+
+inline const std::map<std::string, HpSpace>& hpSpaces() {
+    static const std::map<std::string, HpSpace> S = {
+        {"lstm", {{16, 16, 16, 0.05, 16}, {48, 48, 48, 0.5, 32},
+                  [](const Vec& v) {
+                      Hp h;
+                      h["n1"] = roundInt(v[0], 16, 128);
+                      h["n2"] = roundInt(v[1], 16, 128);
+                      h["n3"] = roundInt(v[2], 16, 128);
+                      h["dropout"] = std::round(v[3] * 1000.0) / 1000.0;
+                      h["batch"] = roundInt(v[4], 16, 32);
+                      return h;
+                  }}},
+        {"cnn", {{16, 16, 16, 16, 0.05, 16}, {32, 32, 64, 48, 0.5, 32},
+                 [](const Vec& v) {
+                     Hp h;
+                     h["f1"] = roundInt(v[0], 16, 32);
+                     h["f2"] = roundInt(v[1], 16, 32);
+                     h["n1"] = roundInt(v[2], 16, 64);
+                     h["n2"] = roundInt(v[3], 16, 48);
+                     h["dropout"] = std::round(v[4] * 1000.0) / 1000.0;
+                     h["batch"] = roundInt(v[5], 16, 32);
+                     return h;
+                 }}}};
+    return S;
+}
+
+// -----------------------------------------------------------------------------
+// 十、数据体检：越界 / 尖峰 / 卡死 / 缺失
+// -----------------------------------------------------------------------------
+
+struct SensorStat {
+    std::string key, name, unit;
+    double lo = 0, hi = 0;
+    int n = 0, oob = 0, spike = 0, flat = 0, missing = 0, flatRuns = 0, flatLen = 0, valid = 0;
+    double minV = 0, maxV = 0, mean = 0, cleanRate = 0;
+};
+
+struct Issue {
+    int i = 0;
+    std::string key, type;                  // oob / missing / spike / flat
+    double v = 0;
+    int len = 0;
+};
+
+struct QC {
+    int n = 0;
+    std::vector<SensorStat> sensors;
+    std::vector<Issue> issues;
+    std::map<std::string, Vec> cleaned;
+    int score = 0, bad = 0, flat = 0, flatRun = 0;
+    std::string grade;
+};
+
+inline double medianOf(Vec a) {
+    if (a.empty()) return std::numeric_limits<double>::quiet_NaN();
+    std::sort(a.begin(), a.end());
+    size_t m = a.size() / 2;
+    return a.size() % 2 ? a[m] : (a[m - 1] + a[m]) / 2.0;
+}
+
+inline QC inspect(const std::map<std::string, Vec>& rawIn, double stepMin = 10.0) {
+    QC q;
+    q.n = int(rawIn.at("do").size());
+    q.flatRun = std::max(12, int(std::llround(120.0 / stepMin)));
+
+    for (const SensorDef& S : sensors()) {
+        auto it = rawIn.find(S.key);
+        if (it == rawIn.end() || int(it->second.size()) != q.n) continue;
+        const Vec& src = it->second;
+        Vec v = src;                                   // NaN 视为缺失
+        SensorStat st;
+        st.key = S.key; st.name = S.name; st.unit = S.unit;
+        st.lo = S.lo; st.hi = S.hi; st.n = q.n;
+
+        for (int i = 0; i < q.n; i++) {
+            if (std::isnan(v[size_t(i)])) { st.missing++; continue; }
+            if (v[size_t(i)] < S.lo || v[size_t(i)] > S.hi) {
+                v[size_t(i)] = std::numeric_limits<double>::quiet_NaN();
+                st.oob++;
+                q.issues.push_back({i, S.key, "oob", src[size_t(i)], 0});
+            }
+        }
+        // 缺失 / 越界 → 线性插值补齐（首尾取最近邻）
+        int i = 0;
+        while (i < q.n) {
+            if (!std::isnan(v[size_t(i)])) { i++; continue; }
+            int j = i;
+            while (j < q.n && std::isnan(v[size_t(j)])) j++;
+            int a = i - 1, b = j;
+            for (int k = i; k < j; k++) {
+                if (a >= 0 && b < q.n) {
+                    double rr = double(k - a) / double(b - a);
+                    v[size_t(k)] = v[size_t(a)] * (1.0 - rr) + v[size_t(b)] * rr;
+                } else if (a >= 0) {
+                    v[size_t(k)] = v[size_t(a)];
+                } else {
+                    v[size_t(k)] = (b < q.n) ? v[size_t(b)] : 0.0;
+                }
+                if (std::isnan(src[size_t(k)])) q.issues.push_back({k, S.key, "missing", 0.0, 0});
+            }
+            i = j;
+        }
+        // 尖峰：相对 5 点滚动中位数的稳健偏差超阈，且跳变后立刻回到原位
+        Vec res(size_t(q.n), 0.0);
+        for (int t = 0; t < q.n; t++) {
+            int a = std::max(0, t - 2), b = std::min(q.n, t + 3);
+            Vec win(v.begin() + a, v.begin() + b);
+            res[size_t(t)] = std::fabs(v[size_t(t)] - medianOf(win));
+        }
+        double mad = medianOf(res) * 1.4826;
+        if (!(mad > 0.0)) mad = 1e-6;
+        double mn = v[0], mx = v[0];
+        for (double x : v) { mn = std::min(mn, x); mx = std::max(mx, x); }
+        double thr = std::max(std::max(8.0 * mad, (mx - mn) * 0.08), 1e-6);
+        for (int t = 1; t < q.n - 1; t++) {
+            if (res[size_t(t)] <= thr) continue;
+            double d1 = v[size_t(t)] - v[size_t(t - 1)], d2 = v[size_t(t)] - v[size_t(t + 1)];
+            if (d1 * d2 > 0.0 && std::fabs(d1) > thr && std::fabs(d2) > thr) {
+                q.issues.push_back({t, S.key, "spike", std::round(v[size_t(t)] * 1000.0) / 1000.0, 0});
+                v[size_t(t)] = std::round((v[size_t(t - 1)] + v[size_t(t + 1)]) / 2.0 * 10000.0) / 10000.0;
+                st.spike++;
+            }
+        }
+        // 卡死：连续相同读数。阈值与该传感器自身分辨率自适应：
+        // 取「相同读数连续长度」的 95 分位数，超过其 2.5 倍（且不少于 flatRun）才判为冻结
+        std::vector<int> runs;
+        int run = 1;
+        for (int t = 1; t < q.n; t++) {
+            if (v[size_t(t)] == v[size_t(t - 1)]) run++;
+            else { runs.push_back(run); run = 1; }
+        }
+        runs.push_back(run);
+        Vec sorted(runs.begin(), runs.end());
+        std::sort(sorted.begin(), sorted.end());
+        int p95 = sorted.empty() ? 1 : int(sorted[size_t(std::min<int>(int(sorted.size()) - 1,
+                                                                    int(std::floor(sorted.size() * 0.95))))]);
+        if (p95 < 1) p95 = 1;
+        int flatLen = std::max(q.flatRun, int(std::ceil(2.5 * p95)));
+        st.flatLen = flatLen;
+        run = 1;
+        for (int t = 1; t <= q.n; t++) {
+            if (t < q.n && v[size_t(t)] == v[size_t(t - 1)]) run++;
+            else {
+                if (run >= flatLen) {
+                    st.flatRuns++; st.flat += run;
+                    q.issues.push_back({t - run, S.key, "flat", 0.0, run});
+                }
+                run = 1;
+            }
+        }
+        double sum = 0.0;
+        int cnt = 0;
+        st.minV = 1e300; st.maxV = -1e300;
+        for (double x : v) {
+            if (!std::isfinite(x)) continue;
+            sum += x; cnt++;
+            st.minV = std::min(st.minV, x); st.maxV = std::max(st.maxV, x);
+        }
+        st.valid = cnt;
+        st.mean = cnt ? sum / cnt : 0.0;
+        st.cleanRate = double(q.n - st.oob - st.spike) / double(q.n) * 100.0;
+        q.sensors.push_back(st);
+        q.cleaned[S.key] = v;
+    }
+
+    int S = std::max(1, int(q.sensors.size()));
+    int bad = 0, flatRuns = 0;
+    for (auto& s : q.sensors) { bad += s.oob + s.spike + s.missing; flatRuns += s.flatRuns; }
+    q.bad = bad; q.flat = flatRuns;
+    q.score = std::max(0, int(std::llround(100.0 - 100.0 * double(bad) / double(q.n * S) - 4.0 * flatRuns)));
+    q.grade = q.score >= 95 ? "优" : q.score >= 85 ? "良" : q.score >= 70 ? "中" : "差";
+    return q;
+}
+
+// -----------------------------------------------------------------------------
+// 十一、三集自适应切分与数据准备
+// -----------------------------------------------------------------------------
+
+// n ≥ 500 → 70/15/15；200 ≤ n < 500 → 75/12.5/12.5；n < 200 → 80/10/10
+struct SplitB {
+    int nTrain = 0, nVal = 0, nTest = 0;
+    double ratio[3] = {0, 0, 0};
+    double base = 0;
+    bool adjusted = false;
+};
+
+inline SplitB splitBounds(int n, int L) {
+    double rv = n >= 500 ? 0.15 : n >= 200 ? 0.125 : 0.10;
+    int nVal = std::max(4, int(std::llround(double(n) * rv)));
+    int nTest = nVal;
+    int nTrain = n - nVal - nTest;
+    bool adjusted = false;
+    int minTrain = std::max(L + 20, int(std::ceil(double(n) * 0.6)));
+    if (nTrain < minTrain) {
+        nVal = nTest = std::max(4, int(std::floor(double(n - minTrain) / 2.0)));
+        nTrain = n - nVal - nTest;
+        adjusted = true;
+    }
+    SplitB b;
+    b.nTrain = nTrain; b.nVal = nVal; b.nTest = nTest;
+    b.ratio[0] = double(nTrain) / n; b.ratio[1] = double(nVal) / n; b.ratio[2] = double(nTest) / n;
+    b.base = rv;
+    b.adjusted = adjusted;
+    return b;
+}
+
+// 训练 / 验证 / 测试三集上下文
+struct Ctx {
+    std::vector<std::string> ch;
+    std::map<std::string, Vec> Z, raw;
+    std::map<std::string, double> mu, sd;
+    bool useTime = false;
+    Vec todMin;
+    double stepMin = 10.0;
+    int F = 1, L = LB;
+    int n = 0, nTrain = 0, nVal = 0, nTest = 0, nValEnd = 0;
+    double ratio[3] = {0, 0, 0};
+    bool adjusted = false;
+    int trainStride = 1;
+    Vec values, z;
+    std::string hash;
+};
+
+struct PrepOpt {
+    int L = LB;
+    Vec todMin;
+    double stepMin = 10.0;
+};
+
+inline double meanOf(const Vec& a) {
+    if (a.empty()) return 0.0;
+    double s = 0.0;
+    for (double v : a) s += v;
+    return s / double(a.size());
+}
+inline double sdOf(const Vec& a, double m) {
+    if (a.empty()) return 1.0;
+    double s = 0.0;
+    for (double v : a) s += (v - m) * (v - m);
+    double r = std::sqrt(s / double(a.size()));
+    return r > 0.0 ? r : 1.0;
+}
+
+// 数据指纹：全部在岗通道参与，用于校验预训练权重与数据是否匹配
+inline std::string hashOf(const std::vector<Vec>& arrs) {
+    uint32_t h = 2166136261u;
+    for (const Vec& a : arrs)
+        for (double v : a) {
+            int32_t iv = int32_t(std::llround((v == v ? v : 0.0) * 100.0));
+            h ^= uint32_t(iv);
+            h *= 16777619u;
+        }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08x", h);
+    return std::string(buf);
+}
+
+// series：体检修复后的各通道数值；每个通道用训练段均值 / 标准差标准化
+inline Ctx prepare(const std::map<std::string, Vec>& series, const PrepOpt& o) {
+    Ctx c;
+    int n = int(series.at("do").size());
+    int L = o.L > 0 ? o.L : LB;
+    SplitB B = splitBounds(n, L);
+    for (const SensorDef& S : sensors()) {
+        auto it = series.find(S.key);
+        if (it != series.end() && int(it->second.size()) == n) c.ch.push_back(S.key);
+    }
+    for (const std::string& k : c.ch) {
+        const Vec& arr = series.at(k);
+        Vec tr(arr.begin(), arr.begin() + B.nTrain);
+        double m = meanOf(tr), s = sdOf(tr, m);
+        Vec z(size_t(n), 0.0);
+        for (int i = 0; i < n; i++) z[size_t(i)] = (arr[size_t(i)] - m) / s;
+        c.Z[k] = z; c.mu[k] = m; c.sd[k] = s; c.raw[k] = arr;
+    }
+    c.useTime = (int(o.todMin.size()) == n);
+    c.todMin = o.todMin;
+    c.stepMin = o.stepMin > 0 ? o.stepMin : 10.0;
+    c.F = int(c.ch.size()) + (c.useTime ? 2 : 0);
+    c.L = L; c.n = n;
+    c.nTrain = B.nTrain; c.nVal = B.nVal; c.nTest = B.nTest;
+    c.nValEnd = B.nTrain + B.nVal;
+    c.ratio[0] = B.ratio[0]; c.ratio[1] = B.ratio[1]; c.ratio[2] = B.ratio[2];
+    c.adjusted = B.adjusted;
+    c.trainStride = std::max(1, int(std::ceil(double(B.nTrain - L) / 800.0)));  // 训练集拟合误差等距抽样
+    c.values = c.raw["do"];
+    c.z = c.Z["do"];
+    std::vector<Vec> hs;
+    for (const std::string& k : c.ch) hs.push_back(c.raw[k]);
+    c.hash = hashOf(hs);
+    return c;
+}
+
+// 时刻标签（'YYYY-MM-DD HH:mm'）→ 当天分钟数，供时刻节律特征使用
+inline Vec todMinutes(const std::vector<std::string>& times) {
+    Vec out;
+    out.reserve(times.size());
+    for (const std::string& t : times) {
+        int h = 0, mi = 0;
+        size_t p = t.find_first_of(" T");
+        bool ok = false;
+        while (p != std::string::npos && p + 1 < t.size()) {
+            size_t q = t.find(':', p + 1);
+            if (q == std::string::npos) { p = t.find_first_of(" T", p + 1); continue; }
+            h = std::atoi(t.substr(p + 1, q - p - 1).c_str());
+            mi = std::atoi(t.substr(q + 1, 2).c_str());
+            ok = true;
+            break;
+        }
+        out.push_back(ok ? h * 60.0 + mi : 0.0);
+    }
+    return out;
+}
+
+// 第 i 个时刻的输入向量：传感器 z 分数 + 时刻节律 sin/cos
+// i ≥ n 时其余传感器保持最新值、时刻按采样间隔外推
+inline Vec featAt(const Ctx& c, int i, const Vec* doArr) {
+    Vec x(size_t(c.F), 0.0);
+    for (size_t k = 0; k < c.ch.size(); k++) {
+        int j = i < c.n ? i : c.n - 1;
+        if (k == 0 && doArr) x[k] = (*doArr)[size_t(i)];
+        else x[k] = c.Z.at(c.ch[k])[size_t(j)];
+    }
+    if (c.useTime) {
+        double tod = i < c.n ? c.todMin[size_t(i)]
+                             : std::fmod(c.todMin[size_t(c.n - 1)] + c.stepMin * double(i - c.n + 1), 1440.0);
+        if (tod < 0) tod += 1440.0;
+        double a = 2.0 * PI * tod / 1440.0;
+        x[size_t(c.F - 2)] = std::sin(a);
+        x[size_t(c.F - 1)] = std::cos(a);
+    }
+    return x;
+}
+
+// 取以 t 结尾、长度 L 的输入窗口；doArr 非空时第 0 通道改用该数组（残差 / 历史值）
+inline Seq winAt(const Ctx& c, int L, int t, const Vec* doArr) {
+    Seq w;
+    w.resize(size_t(L));
+    for (int k = 0; k < L; k++) w[size_t(k)] = featAt(c, t - L + k, doArr);
+    return w;
+}
+// -----------------------------------------------------------------------------
+// 十二、模型训练（single-model fit）与推理
+// -----------------------------------------------------------------------------
+
+struct FitOpts {
+    int epochs = 60, patience = 10;
+    int maxPerEpoch = 900, monitorCap = 240;      // 每轮更新窗口上限 / 早停监控子集上限
+    int woaWhales = 3, woaIters = 2, woaEpochs = 4;
+    int batch = 0;                                 // 0 = 用模型默认 batch
+    double lr = 1e-3;
+    std::function<void(const std::string&, double)> onProgress;   // 阶段, 数值
+};
+
+struct Trained {
+    std::string key, name, kind, arch, woaKind;
+    uint32_t seed = 0;
+    int F = 1;
+    std::vector<std::string> ch;
+    bool useTime = false;
+    Arima arima;
+    bool hasArima = false;
+    Hp hp;
+    std::unique_ptr<Sequential> net;
+    LinModel lin;
+    bool hasLin = false;
+    double alpha = 1.0;                           // 神经网络修正项调配系数
+    long params = 0;
+    std::string note;
+    Vec loss, valLoss;
+    int epochs = 0, bestEpoch = 0;
+    double bestVal = 0.0;
+    int nTrain = 0, nVal = 0, nMonitor = 0;
+    Vec woaCurve, woaBest;
+    int woaEvals = 0;
+};
+
+// 供多步滚动反复取窗：第 0 通道取传入的历史数组，其余传感器保持最新值、时刻特征外推
+inline Seq winOf(const Vec& hist, const Ctx& c) {
+    int L = c.L, t = int(hist.size());
+    Seq w;
+        w.resize(size_t(L));
+    for (int k = 0; k < L; k++) {
+        Vec f = featAt(c, t - L + k, nullptr);
+        f[0] = hist[size_t(t - L + k)];
+        w[size_t(k)] = f;
+    }
+    return w;
+}
+
+// 预测目标序列：纯网络 / 线性模型用 z 本身；混合模型用「z − ARIMA 一步预测」的残差
+inline Vec seriesFor(const Ctx& c, const Spec& sp, const Arima& arima, int tEnd) {
+    if (sp.kind != "hybrid") return c.z;
+    int n = tEnd > 0 ? tEnd : c.n;
+    Vec y(c.z.begin(), c.z.begin() + n);
+    Vec ap = arimaApply(arima, y);
+    Vec r(y.size(), 0.0);
+    for (int t = 0; t < n; t++) r[size_t(t)] = c.z[size_t(t)] - ap[size_t(t)];
+    return r;
+}
+
+// 训练 / 验证窗口；纯网络学一阶增量（Δz = z_t − z_{t−1}）
+inline void windowsOf(const Ctx& c, const Vec& r, int from, int to, bool diff, Dataset& X, Vec& Y) {
+    for (int t = std::max(c.L, from); t < to; t++) {
+        X.push_back(winAt(c, c.L, t, &r));
+        Y.push_back(diff ? r[size_t(t)] - r[size_t(t - 1)] : r[size_t(t)]);
+    }
+}
+
+inline Vec predictNet(const Trained& tr, const Dataset& X) {
+    Vec out(X.size(), 0.0);
+    if (!tr.net) return out;
+    for (size_t i = 0; i < X.size(); i++) out[i] = tr.net->forward(X[i], false)[0][0];
+    return out;
+}
+
+// 训练单个模型：训练集拟合、验证集早停、WOA 以验证损失寻优
+inline Trained fit(const Ctx& c, const std::string& key, const FitOpts& o) {
+    Trained tr;
+    const Spec& sp = specs().at(key);
+    tr.key = key; tr.name = sp.name; tr.kind = sp.kind;
+    tr.arch = sp.arch; tr.woaKind = sp.woaKind;
+    tr.F = c.F; tr.ch = c.ch; tr.useTime = c.useTime;
+
+    int idx = 0;
+    for (size_t i = 0; i < modelKeys().size(); i++)
+        if (modelKeys()[i] == key) idx = int(i);
+    tr.seed = 2021u + uint32_t(idx) * 7u;          // 每模型固定种子，结果可复现
+
+    Arima arima;
+    bool hasArima = false;
+    if (sp.kind == "arima" || sp.kind == "hybrid") {
+        Vec y(c.z.begin(), c.z.begin() + c.nTrain);
+        hasArima = arimaFit(y, arima);
+        if (hasArima) { tr.arima = arima; tr.hasArima = true; }
+    }
+    if (sp.kind == "arima") {
+        tr.params = hasArima ? long(arima.p + arima.q + 1) : 0;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "AIC 选定 order=(%d,%d,%d)", arima.p, arima.d, arima.q);
+        tr.note = buf;
+        tr.hp = sp.hp;
+        return tr;
+    }
+    // 简约线性候选：全部通道整段窗口 → 溶氧一阶增量，岭回归闭式解（只用训练集）
+    if (sp.kind == "linear") {
+        Dataset X; Vec Y;
+        windowsOf(c, c.z, 0, c.nTrain, true, X, Y);
+        tr.lin = fitARLinear(X, Y, 1e-2);
+        tr.hasLin = true;
+        tr.hp = sp.hp;
+        tr.params = long(tr.lin.w.size());
+        tr.note = "岭回归 λ=1e-2，闭式解";
+        return tr;
+    }
+
+    Vec r = seriesFor(c, sp, arima, 0);
+    bool diff = (sp.kind == "nn");
+    Dataset WX, VX;
+    Vec WY, VY;
+    windowsOf(c, r, 0, c.nTrain, diff, WX, WY);              // 训练集窗口
+    windowsOf(c, r, c.nTrain, c.nValEnd, diff, VX, VY);      // 独立验证集窗口
+    Vec VYraw = VY;
+
+    // 混合模型线性旁路：先用岭回归把「线性可解释」的部分提走，网络只学剩余非线性残差
+    if (sp.kind == "hybrid") {
+        tr.lin = fitARLinear(WX, WY, 1e-2);
+        tr.hasLin = true;
+        Vec lpW = predictARLinear(tr.lin, WX), lpV = predictARLinear(tr.lin, VX);
+        for (size_t i = 0; i < WY.size(); i++) WY[i] -= lpW[i];
+        for (size_t i = 0; i < VY.size(); i++) VY[i] -= lpV[i];
+    }
+    int cap = std::max(64, o.maxPerEpoch);
+    // 早停监控子集：验证窗口超限时等距抽取，降低每轮验证开销；最终指标仍在完整验证集上算
+    int vmCap = std::max(64, o.monitorCap);
+    int vSkip = std::max(1, int(std::ceil(double(VX.size()) / double(vmCap))));
+    Dataset VMX;
+    Vec VMY;
+    std::vector<int> vmIdx;
+    for (int i = 0; i < int(VX.size()); i += vSkip) {
+        VMX.push_back(VX[size_t(i)]);
+        VMY.push_back(VY[size_t(i)]);
+        vmIdx.push_back(i);
+    }
+
+    Hp hp = sp.hp;
+    if (!sp.woaKind.empty()) {                                // WOA 超参数寻优
+        const HpSpace& space = hpSpaces().at(sp.woaKind);
+        std::map<std::string, double> cache;
+        int evals = 0;
+        auto fitness = [&](const Vec& x) -> double {
+            Hp h = space.decode(x);
+            std::string sig;
+            for (auto& kv : h) sig += kv.first + "=" + std::to_string(kv.second) + ";";
+            auto it = cache.find(sig);
+            if (it != cache.end()) return it->second;          // 同一组超参只训一次
+            auto net = buildArch(sp.arch, h, tr.seed, c.F);
+            TrainOpts to;
+            to.epochs = o.woaEpochs;
+            to.patience = 99;                                  // 寻优阶段不早停
+            to.batch = o.batch > 0 ? o.batch : int(hpv(h, "batch", 32));
+            to.lr = o.lr;
+            to.maxPerEpoch = cap;
+            to.seed = tr.seed;
+            to.valX = &VMX;
+            to.valY = &VMY;
+            TrainResult res = trainNet(*net, WX, WY, to);
+            double val = (res.valLoss.empty() ? 1e9 : res.valLoss.back())
+                         + 0.003 * double(net->count()) / 1000.0;   // 复杂度惩罚
+            cache[sig] = val;
+            evals++;
+            if (o.onProgress) o.onProgress("woa", val);
+            return val;
+        };
+        WOA w(space.lb, space.ub, fitness, o.woaWhales, o.woaIters, 42u);
+        w.run();
+        hp = space.decode(w.best);
+        tr.woaCurve = w.curve;
+        tr.woaBest = w.best;
+        tr.woaEvals = evals;
+    }
+
+    TrainOpts to;
+    to.epochs = o.epochs;
+    to.patience = o.patience;
+    to.batch = o.batch > 0 ? o.batch : int(hpv(hp, "batch", 32));
+    to.lr = o.lr;
+    to.maxPerEpoch = cap;
+    to.seed = tr.seed;
+    to.valX = &VMX;
+    to.valY = &VMY;
+    to.onEpoch = [&](int, double, double v) {
+        if (o.onProgress) o.onProgress("epoch", v);
+        return true;
+    };
+    tr.net = buildArch(sp.arch, hp, tr.seed, c.F);
+    TrainResult res = trainNet(*tr.net, WX, WY, to);
+    tr.hp = hp;
+    tr.loss = res.loss;
+    tr.valLoss = res.valLoss;
+    tr.epochs = res.epochs;
+    tr.bestEpoch = res.bestEpoch;
+    tr.bestVal = res.bestVal;
+
+    // α 调配系数：在验证监控子集上做一元最小二乘 ŷ = 线性部分 + α·网络输出，截断到 [0,1]。
+    // 网络无解释力时 α → 0，混合模型退化为线性模型，避免噪声项损害泛化。
+    if (tr.hasLin && !VMX.empty()) {
+        Vec np = predictNet(tr, VMX);
+        double sxy = 0.0, sxx = 0.0;
+        for (size_t i = 0; i < np.size(); i++) {
+            double t = VYraw[size_t(vmIdx[i])];
+            sxy += np[i] * t;
+            sxx += np[i] * np[i];
+        }
+        tr.alpha = sxx > 1e-18 ? std::max(0.0, std::min(1.0, sxy / sxx)) : 0.0;
+    }
+    tr.params = (tr.net ? tr.net->count() : 0) + (tr.hasLin ? long(tr.lin.w.size()) : 0);
+    tr.nTrain = int(WY.size());
+    tr.nVal = int(VY.size());
+    tr.nMonitor = int(VMY.size());
+    return tr;
+}
+
+// 一步预测（标准化尺度）：训练段等距抽样，验证 / 测试段全量滚动一步预测
+inline Vec fitted(const Ctx& c, const Trained& tr) {
+    const Spec& sp = specs().at(tr.key);
+    Vec out(size_t(c.n), std::numeric_limits<double>::quiet_NaN());
+    if (sp.kind == "arima") return arimaApply(tr.arima, c.z);
+
+    if (sp.kind == "linear") {
+        std::vector<int> idx;
+        for (int t = c.L; t < c.nTrain; t += c.trainStride) idx.push_back(t);
+        for (int t = c.nTrain; t < c.n; t++) idx.push_back(t);
+        Dataset X;
+        for (int t : idx) X.push_back(winAt(c, c.L, t, nullptr));
+        Vec p = predictARLinear(tr.lin, X);
+        for (size_t i = 0; i < idx.size(); i++)
+            out[size_t(idx[i])] = c.z[size_t(idx[i] - 1)] + p[i];
+        return out;
+    }
+
+    Vec r = seriesFor(c, sp, tr.arima, 0);
+    const Vec* doArr = (sp.kind == "hybrid") ? &r : nullptr;
+    bool diff = (sp.kind == "nn");
+    std::vector<int> idx;
+    for (int t = c.L; t < c.nTrain; t += c.trainStride) idx.push_back(t);
+    for (int t = c.nTrain; t < c.n; t++) idx.push_back(t);
+    Dataset X;
+    for (int t : idx) X.push_back(winAt(c, c.L, t, doArr));
+
+    Vec p = predictNet(tr, X);
+    Vec ap, lp;
+    if (sp.kind == "hybrid") ap = arimaApply(tr.arima, c.z);
+    if (tr.hasLin) lp = predictARLinear(tr.lin, X);
+
+    for (size_t i = 0; i < idx.size(); i++) {
+        int t = idx[i];
+        double base = !ap.empty() ? ap[size_t(t)] : (diff ? c.z[size_t(t - 1)] : 0.0);
+        out[size_t(t)] = tr.alpha * p[i] + base + (lp.empty() ? 0.0 : lp[i]);
+    }
+    return out;
+}
+
+// 以序列前 tEnd 个点为历史，多步滚动预测 H 步（标准化尺度）
+inline Vec forecastFrom(const Ctx& c, const Trained& tr, int tEnd, int H) {
+    const Spec& sp = specs().at(tr.key);
+    if (sp.kind == "arima") {
+        Vec y(c.z.begin(), c.z.begin() + tEnd);
+        return arimaRoll(tr.arima, y, H);
+    }
+    if (sp.kind == "linear") {
+        Vec hist(c.z.begin(), c.z.begin() + tEnd), out(size_t(H), 0.0);
+        for (int h = 0; h < H; h++) {
+            Dataset one{winOf(hist, c)};
+            double v = hist.back() + predictARLinear(tr.lin, one)[0];
+            hist.push_back(v);
+            out[size_t(h)] = v;
+        }
+        return out;
+    }
+    if (sp.kind == "nn") {
+        Vec hist(c.z.begin(), c.z.begin() + tEnd), out(size_t(H), 0.0);
+        for (int h = 0; h < H; h++) {
+            Seq w = winOf(hist, c);
+            double v = hist.back() + tr.net->forward(w, false)[0][0];
+            hist.push_back(v);
+            out[size_t(h)] = v;
+        }
+        return out;
+    }
+    Vec A = arimaRoll(tr.arima, Vec(c.z.begin(), c.z.begin() + tEnd), H);
+    Vec r = seriesFor(c, sp, tr.arima, tEnd);
+    Vec hist = r, out(size_t(H), 0.0);
+    for (int h = 0; h < H; h++) {
+        Seq w = winOf(hist, c);
+        double l = tr.hasLin ? predictARLinear(tr.lin, Dataset{w})[0] : 0.0;
+        double p = l + tr.alpha * tr.net->forward(w, false)[0][0];
+        hist.push_back(p);
+        out[size_t(h)] = p + A[size_t(h)];
+    }
+    return out;
+}
+
+inline Vec forecast(const Ctx& c, const Trained& tr, int H) { return forecastFrom(c, tr, c.n, H); }
+
+// 以任意历史窗口做一步预测（标准化尺度），供归因分析反复调用
+inline double stepFromWindow(const Ctx& c, const Trained& tr, const Seq& W, const Vec& zDo) {
+    (void)c;                                   // 该函数只用窗口特征与模型参数，上下文仅为接口一致
+    const Spec& sp = specs().at(tr.key);
+    // 纯统计模型不使用窗口特征，直接取 ARIMA 在窗口末端的线性项
+    if (sp.kind == "arima") {
+        Vec ap = arimaApply(tr.arima, zDo);
+        return ap.empty() ? 0.0 : ap.back();
+    }
+    if (sp.kind == "nn") return W.back()[0] + tr.net->forward(W, false)[0][0];
+    if (sp.kind == "linear") return W.back()[0] + predictARLinear(tr.lin, Dataset{W})[0];
+    Vec ap = arimaApply(tr.arima, zDo);
+    return ap[W.size() - 1] + (tr.hasLin ? predictARLinear(tr.lin, Dataset{W})[0] : 0.0)
+           + tr.alpha * tr.net->forward(W, false)[0][0];
+}
+
+// 多步滚动回测：在 [from, to) 内每 H 步设一个起点，各预测 H 步（原始单位 mg/L）
+struct RollRes {
+    double rmse = 0.0, mae = 0.0;
+    int n = 0, origins = 0, horizon = 0;
+};
+
+inline RollRes rollBacktest(const Ctx& c, const std::function<Vec(int, int)>& predictFrom,
+                            int from, int to, int H) {
+    RollRes r;
+    r.horizon = H;
+    double se = 0.0, ae = 0.0;
+    int n = 0, origins = 0;
+    double mu = c.mu.at("do"), sd = c.sd.at("do");
+    for (int s = from; s + H <= to; s += H) {
+        Vec p = predictFrom(s, H);                          // 原始单位
+        origins++;
+        for (int h = 0; h < H; h++) {
+            double e = p[size_t(h)] - c.values[size_t(s + h)];
+            se += e * e;
+            ae += std::fabs(e);
+            n++;
+        }
+    }
+    (void)mu; (void)sd;
+    r.n = n;
+    r.origins = origins;
+    r.rmse = n ? std::sqrt(se / n) : 0.0;
+    r.mae = n ? ae / n : 0.0;
+    return r;
+}
+
+// 模型版回测：内部把标准化预测换算到原始单位
+inline RollRes rollBacktestModel(const Ctx& c, const Trained& tr, int from, int to, int H) {
+    double mu = c.mu.at("do"), sd = c.sd.at("do");
+    return rollBacktest(c, [&](int s, int h) {
+        Vec p = forecastFrom(c, tr, s, h);
+        for (double& v : p) v = v * sd + mu;
+        return p;
+    }, from, to, H);
+}
+// -----------------------------------------------------------------------------
+// 十三、评价指标、信息准则、预警命中、DM 检验、自助法区间
+// -----------------------------------------------------------------------------
+
+struct Metrics {
+    double mae = 0, rmse = 0, mape = 0, r2 = 0, usable = 0;
+    int n = 0;
+    double sse = 0;
+};
+
+// 原始单位（mg/L）：MAE / RMSE / MAPE / R² / 工程可用率（误差 ≤ 0.3 mg/L 占比）
+inline Metrics metrics(const Vec& y, const Vec& p, int from, int to, int step = 1) {
+    Metrics m;
+    if (to <= 0 || to > int(y.size())) to = int(y.size());
+    if (step < 1) step = 1;
+    double ybar = 0.0;
+    int cnt = 0;
+    for (int t = from; t < to; t += step) {
+        if (!std::isfinite(p[size_t(t)])) continue;
+        ybar += y[size_t(t)];
+        cnt++;
+    }
+    if (!cnt) return m;
+    ybar /= cnt;
+    double ae = 0, se = 0, ape = 0, sst = 0;
+    int ok = 0, n = 0;
+    for (int t = from; t < to; t += step) {
+        if (!std::isfinite(p[size_t(t)])) continue;
+        double e = p[size_t(t)] - y[size_t(t)];
+        ae += std::fabs(e);
+        se += e * e;
+        if (y[size_t(t)] != 0.0) ape += std::fabs(e / y[size_t(t)]);
+        if (std::fabs(e) <= 0.3) ok++;
+        sst += (y[size_t(t)] - ybar) * (y[size_t(t)] - ybar);
+        n++;
+    }
+    m.n = n;
+    m.mae = ae / n;
+    m.rmse = std::sqrt(se / n);
+    m.mape = ape / n * 100.0;
+    m.r2 = sst > 0 ? 1.0 - se / sst : 0.0;
+    m.usable = double(ok) / n * 100.0;
+    m.sse = se;
+    return m;
+}
+
+// 信息准则（训练集）：k = 自由参数个数，n = 训练样本数
+struct InfoCrit {
+    double aic = 0, bic = 0;
+};
+
+inline InfoCrit infoCrit(int n, double sse, long params) {
+    InfoCrit ic;
+    double s = std::max(sse, 1e-12) / double(std::max(1, n));
+    double k = double(params) + 1.0;
+    ic.aic = double(n) * std::log(s) + 2.0 * k;
+    ic.bic = double(n) * std::log(s) + k * std::log(double(n));
+    return ic;
+}
+
+// 预警命中：以预警线为界统计命中 / 误报 / 漏报与平均提前量
+struct AlarmStat {
+    int tp = 0, fp = 0, fn = 0, tn = 0;
+    double precision = 0, recall = 0, f1 = 0, leadMin = 0;
+    int events = 0, alarms = 0, n = 0, horizon = 6;
+    double warn = 0;
+};
+
+inline AlarmStat alarmStats(const Ctx& c, const std::function<Vec(int, int)>& fc,
+                            int from, int to, double warn, int H = 6, int stride = 0) {
+    AlarmStat a;
+    a.horizon = H;
+    a.warn = warn;
+    if (stride <= 0) stride = std::max(1, int(std::llround(H / 2.0)));
+    int tp = 0, fp = 0, fn = 0, tn = 0;
+    double lead = 0.0;
+    for (int s = from; s + H <= to; s += stride) {
+        Vec p = fc(s, H);
+        int alarmAt = -1, eventAt = -1;
+        for (int h = 0; h < H; h++) {                       // 首次跌破的时刻
+            if (alarmAt < 0 && p[size_t(h)] < warn) alarmAt = h;
+            if (eventAt < 0 && c.values[size_t(s + h)] < warn) eventAt = h;
+        }
+        if (alarmAt >= 0 && eventAt >= 0) { tp++; lead += double(eventAt + 1) * c.stepMin; }
+        else if (alarmAt >= 0) fp++;
+        else if (eventAt >= 0) fn++;
+        else tn++;
+    }
+    a.tp = tp; a.fp = fp; a.fn = fn; a.tn = tn;
+    a.n = tp + fp + fn + tn;
+    a.events = tp + fn;
+    a.alarms = tp + fp;
+    a.precision = (tp + fp) ? double(tp) / double(tp + fp) : 0.0;
+    a.recall = (tp + fn) ? double(tp) / double(tp + fn) : 0.0;
+    a.f1 = (a.precision + a.recall) ? 2.0 * a.precision * a.recall / (a.precision + a.recall) : 0.0;
+    a.leadMin = tp ? lead / tp : std::numeric_limits<double>::quiet_NaN();
+    return a;
+}
+
+inline double normCdf(double z) {
+    double t = 1.0 / (1.0 + 0.2316419 * z);
+    double p = t * (0.3193815 + t * (-0.3565638 + t * (1.7814779 + t * (-1.8212564 + t * 1.3302744))));
+    return 1.0 - 0.3989423 * std::exp(-z * z / 2.0) * p;
+}
+
+// Diebold–Mariano 检验（测试集，绝对误差损失，含一阶自协方差修正），返回双侧 p 值
+inline double dmTest(const Ctx& c, const Vec& pA, const Vec& pB) {
+    int n = c.n - c.nValEnd;
+    if (n <= 1) return 1.0;
+    Vec d(size_t(n), 0.0);
+    double db = 0.0;
+    for (int i = 0; i < n; i++) {
+        int t = c.nValEnd + i;
+        d[size_t(i)] = std::fabs(c.values[size_t(t)] - pA[size_t(t)])
+                       - std::fabs(c.values[size_t(t)] - pB[size_t(t)]);
+        db += d[size_t(i)];
+    }
+    db /= n;
+    double g0 = 0.0, g1 = 0.0;
+    for (int i = 0; i < n; i++) g0 += (d[size_t(i)] - db) * (d[size_t(i)] - db);
+    g0 /= n;
+    for (int i = 1; i < n; i++) g1 += (d[size_t(i)] - db) * (d[size_t(i - 1)] - db);
+    g1 /= n;
+    double v = (g0 + 2.0 * g1) / n;
+    if (v <= 1e-14) return 1.0;
+    return 2.0 * (1.0 - normCdf(std::fabs(db / std::sqrt(v))));
+}
+
+// 预测区间：残差自助法（用验证 + 测试段一步残差做递归扰动，取 5% / 50% / 95% 分位）
+struct Band {
+    Vec lo, hi, med, minPath;
+};
+
+inline Band band(const Ctx& c, const Vec& fittedVals, const Vec& fc, int H, int paths = 200) {
+    Vec res;
+    for (int t = c.nTrain; t < c.n; t++) {
+        if (std::isfinite(fittedVals[size_t(t)]))
+            res.push_back(fittedVals[size_t(t)] - c.values[size_t(t)]);
+    }
+    Band b;
+    b.lo.assign(size_t(H), 0.0);
+    b.hi.assign(size_t(H), 0.0);
+    b.med.assign(size_t(H), 0.0);
+    b.minPath.assign(size_t(paths), 0.0);
+    if (res.empty()) return b;
+    Rng r(7u);
+    std::vector<Vec> sims;
+    sims.resize(size_t(paths));
+    for (int p = 0; p < paths; p++) {
+        Vec s(size_t(H), 0.0);
+        double e = 0.0, mn = std::numeric_limits<double>::infinity();
+        for (int h = 0; h < H; h++) {
+            e = 0.92 * e + res[size_t(int(r.next() * double(res.size()))) % res.size()];
+            double v = fc[size_t(h)] + e;
+            s[size_t(h)] = v;
+            mn = std::min(mn, v);
+        }
+        sims[size_t(p)] = s;
+        b.minPath[size_t(p)] = mn;
+    }
+    for (int h = 0; h < H; h++) {
+        Vec col(size_t(paths), 0.0);
+        for (int p = 0; p < paths; p++) col[size_t(p)] = sims[size_t(p)][size_t(h)];
+        std::sort(col.begin(), col.end());
+        b.lo[size_t(h)] = col[size_t(int(0.05 * paths))];
+        b.hi[size_t(h)] = col[size_t(int(0.95 * paths))];
+        b.med[size_t(h)] = col[size_t(int(0.5 * paths))];
+    }
+    return b;
+}
+
+// -----------------------------------------------------------------------------
+// 十四、可解释性：传感器 Shapley（精确枚举 2^P 个联盟）+ 三时间切片 Shapley
+//     + 逐滞后遮挡
+// -----------------------------------------------------------------------------
+
+struct Exp {
+    int t = 0, L = 0;
+    double fAll = 0, f0 = 0, base = 0, pred = 0, slope6 = 0, level = 0;
+    Vec playerZ, phiZ, occZ, occ;
+    std::vector<std::string> ch;
+    double trueNext = 0;
+    bool hasTrue = false;
+    // finalize 之后填充
+    double target = 0;
+    Vec phi;
+    std::vector<std::string> playerKeys;
+    Vec playerPhi, playerShare;
+    std::vector<std::string> sliverNames;
+    Vec sliverPhi, sliverShare;
+    std::vector<Vec> sliverOcc;
+};
+
+inline long factorial(int n) {
+    long r = 1;
+    for (int i = 2; i <= n; i++) r *= i;
+    return r;
+}
+inline int popcnt(unsigned m) {
+    int c = 0;
+    while (m) { c += int(m & 1u); m >>= 1; }
+    return c;
+}
+
+inline Exp explain(const Ctx& c, const Trained& tr, int t) {
+    Exp e;
+    e.t = t;
+    e.L = c.L;
+    const Spec& sp = specs().at(tr.key);
+    bool diff = (sp.kind == "nn" || sp.kind == "linear");
+    Vec r = seriesFor(c, sp, tr.arima, 0);
+    Seq W = winAt(c, c.L, t, diff ? nullptr : &r);
+    Vec zDo(size_t(c.L), 0.0);
+    for (int k = 0; k < c.L; k++) zDo[size_t(k)] = c.z[size_t(t - c.L + k)];
+
+    auto F = [&](const std::vector<char>& keep) {
+        Seq Wm = W;
+        for (size_t s = 0; s < Wm.size(); s++)
+            for (int ci = 0; ci < c.F; ci++)
+                if (!keep[size_t(ci)]) Wm[s][size_t(ci)] = 0.0;   // 通道遮蔽 = 置 0
+        return stepFromWindow(c, tr, Wm, zDo);
+    };
+    std::vector<char> all(size_t(c.F), 1), none(size_t(c.F), 0);
+    e.fAll = F(all);
+    e.f0 = F(none);
+
+    // ① 传感器 Shapley：玩家 = 每路在岗传感器 + 时刻节律
+    int chN = int(c.ch.size());
+    std::vector<std::string> players = c.ch;
+    if (c.useTime) players.push_back("time");
+    int P = int(players.size());
+    std::vector<std::vector<int>> chOf;
+    chOf.resize(size_t(P));
+    for (int i = 0; i < P; i++) {
+        if (players[size_t(i)] == "time") { chOf[size_t(i)] = {chN, chN + 1}; }
+        else {
+            for (int k = 0; k < chN; k++)
+                if (c.ch[size_t(k)] == players[size_t(i)]) chOf[size_t(i)] = {k};
+        }
+    }
+    size_t nCoal = size_t(1) << P;
+    Vec fv(nCoal, 0.0);
+    for (size_t m = 0; m < nCoal; m++) {
+        std::vector<char> keep(size_t(c.F), 0);
+        for (int i = 0; i < P; i++)
+            if ((m >> i) & 1u)
+                for (int ci : chOf[size_t(i)]) keep[size_t(ci)] = 1;
+        fv[m] = F(keep);
+    }
+    e.playerZ.assign(size_t(P), 0.0);
+    e.ch.clear();
+    for (int i = 0; i < P; i++) {
+        double s = 0.0;
+        for (size_t m = 0; m < nCoal; m++) {
+            if ((m >> i) & 1u) continue;
+            int sz = popcnt((unsigned)m);
+            double w = double(factorial(sz)) * double(factorial(P - sz - 1)) / double(factorial(P));
+            s += w * (fv[m | (size_t(1) << i)] - fv[m]);
+        }
+        e.playerZ[size_t(i)] = s;
+    }
+    e.ch = players;
+
+    // ② 三时间切片 Shapley（远 / 中 / 近，覆盖全部通道）
+    int k3 = c.L / 3;
+    auto Fs = [&](const std::vector<char>& use) {
+        Seq Wm = W;
+        for (size_t s = 0; s < Wm.size(); s++) {
+            int seg = std::min(2, int(s) / std::max(1, k3));
+            if (!use[size_t(seg)])
+                for (int ci = 0; ci < c.F; ci++) Wm[s][size_t(ci)] = 0.0;
+        }
+        return stepFromWindow(c, tr, Wm, zDo);
+    };
+    double fsAll = Fs({1, 1, 1}), fs0 = Fs({0, 0, 0});
+    e.phiZ.assign(3, 0.0);
+    for (int i = 0; i < 3; i++) {
+        std::vector<int> o;
+        for (int x = 0; x < 3; x++) if (x != i) o.push_back(x);
+        std::vector<char> one(3, 0), two0(3, 0), two1(3, 0);
+        one[size_t(i)] = 1;
+        two0[size_t(i)] = 1; two0[size_t(o[0])] = 1;
+        two1[size_t(i)] = 1; two1[size_t(o[1])] = 1;
+        std::vector<char> oneo0(3, 0), oneo1(3, 0), twoo(3, 0);
+        oneo0[size_t(o[0])] = 1;
+        oneo1[size_t(o[1])] = 1;
+        twoo[size_t(o[0])] = 1; twoo[size_t(o[1])] = 1;
+        e.phiZ[size_t(i)] = (1.0 / 3.0) * (Fs(one) - fs0)
+                            + (1.0 / 6.0) * (Fs(two0) - Fs(oneo0))
+                            + (1.0 / 6.0) * (Fs(two1) - Fs(oneo1))
+                            + (1.0 / 3.0) * (fsAll - Fs(twoo));
+    }
+
+    // ③ 逐滞后遮挡（只遮溶氧通道）
+    e.occZ.assign(size_t(c.L), 0.0);
+    for (int i = 0; i < c.L; i++) {
+        Seq Wm = W;
+        Wm[size_t(i)][0] = 0.0;
+        e.occZ[size_t(i)] = stepFromWindow(c, tr, Wm, zDo) - e.fAll;
+    }
+
+    double sd = c.sd.at("do"), mu = c.mu.at("do");
+    e.base = e.f0 * sd + mu;
+    e.pred = e.fAll * sd + mu;
+    e.occ.assign(size_t(c.L), 0.0);
+    for (int i = 0; i < c.L; i++) e.occ[size_t(i)] = e.occZ[size_t(i)] * sd;
+    double last0 = W[size_t(c.L - 6)][0], last5 = W[size_t(c.L - 1)][0];
+    e.slope6 = (last5 - last0) * sd;
+    e.level = W[size_t(c.L - 1)][0] * sd + mu;
+    if (t < c.n && std::isfinite(c.values[size_t(t)])) {
+        e.trueNext = c.values[size_t(t)];
+        e.hasTrue = true;
+    }
+    return e;
+}
+
+// 把 Shapley 值缩放到可加（pred − base），整理为可直接展示的归因结果
+inline Exp& finalizeExp(Exp& e, const Ctx* c) {
+    e.target = e.pred - e.base;
+    double totZ = 0.0;
+    for (double v : e.phiZ) totZ += v;
+    double k = totZ != 0.0 ? e.target / totZ : 0.0;
+    e.phi.assign(size_t(e.phiZ.size()), 0.0);
+    for (size_t i = 0; i < e.phiZ.size(); i++) e.phi[i] = e.phiZ[i] * k;
+
+    double absSum = 0.0;
+    for (double v : e.phi) absSum += std::fabs(v);
+    if (absSum == 0.0) absSum = 1.0;
+
+    std::vector<std::string> keys = c ? c->ch : e.ch;
+    if (c && c->useTime) keys.push_back("time");
+    if (keys.size() > e.playerZ.size()) keys.resize(e.playerZ.size());
+    e.playerKeys = keys;
+    double totP = 0.0;
+    for (double v : e.playerZ) totP += v;
+    double kp = totP != 0.0 ? e.target / totP : 0.0;
+    e.playerPhi.assign(e.playerZ.size(), 0.0);
+    double absP = 0.0;
+    for (size_t i = 0; i < e.playerZ.size(); i++) {
+        e.playerPhi[i] = e.playerZ[i] * kp;
+        absP += std::fabs(e.playerPhi[i]);
+    }
+    if (absP == 0.0) absP = 1.0;
+    e.playerShare.assign(e.playerPhi.size(), 0.0);
+    for (size_t i = 0; i < e.playerPhi.size(); i++) e.playerShare[i] = std::fabs(e.playerPhi[i]) / absP;
+
+    e.sliverNames = {"远端（3~4 小时前）", "中段（1.5~3 小时前）", "近端（0~1.5 小时前）"};
+    e.sliverPhi = e.phi;
+    e.sliverShare.assign(3, 0.0);
+    for (int i = 0; i < 3; i++) e.sliverShare[size_t(i)] = std::fabs(e.phi[size_t(i)]) / absSum;
+    e.sliverOcc.clear();
+    int seg = e.L / 3;
+    for (int i = 0; i < 3; i++) {
+        int a = i * seg, b = (i == 2) ? e.L : (i + 1) * seg;
+        e.sliverOcc.push_back(Vec(e.occ.begin() + a, e.occ.begin() + b));
+    }
+    return e;
+}
+
+// 传感器耦合矩阵：训练段各通道原始值一阶差分后的 Pearson 相关
+struct CorrMat {
+    std::vector<std::string> names, keys;
+    std::vector<Vec> m;
+};
+
+inline CorrMat corrMatrix(const Ctx& c) {
+    CorrMat out;
+    int K = int(c.ch.size());
+    std::vector<Vec> d;
+    for (const std::string& k : c.ch) {
+        const Vec& a = c.raw.at(k);
+        Vec o(size_t(std::max(0, c.nTrain - 1)), 0.0);
+        for (size_t i = 0; i < o.size(); i++) o[i] = a[i + 1] - a[i];
+        d.push_back(o);
+    }
+    auto cor = [](const Vec& a, const Vec& b) {
+        size_t n = std::min(a.size(), b.size());
+        if (!n) return 0.0;
+        double ma = 0, mb = 0;
+        for (size_t i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+        ma /= n; mb /= n;
+        double sab = 0, saa = 0, sbb = 0;
+        for (size_t i = 0; i < n; i++) {
+            double x = a[i] - ma, y = b[i] - mb;
+            sab += x * y; saa += x * x; sbb += y * y;
+        }
+        return (saa > 0 && sbb > 0) ? sab / std::sqrt(saa * sbb) : 0.0;
+    };
+    for (int i = 0; i < K; i++) {
+        Vec row(size_t(K), 0.0);
+        for (int j = 0; j < K; j++) row[size_t(j)] = (i == j) ? 1.0 : cor(d[size_t(i)], d[size_t(j)]);
+        out.m.push_back(row);
+        out.keys.push_back(c.ch[size_t(i)]);
+    }
+    for (const SensorDef& S : sensors())
+        for (const std::string& k : c.ch)
+            if (k == S.key) out.names.push_back(S.name);
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// 十五、参照基线（只用训练集）：持续性预测
+// -----------------------------------------------------------------------------
+
+inline Vec persistenceFitted(const Ctx& c) {
+    Vec p(size_t(c.n), 0.0);
+    p[0] = c.z[0];
+    for (int t = 1; t < c.n; t++) p[size_t(t)] = c.z[size_t(t - 1)];
+    return p;
+}
+
+inline Vec persistenceForecast(const Ctx& c, int tEnd, int H) {
+    return Vec(size_t(H), c.z[size_t(std::max(0, tEnd - 1))]);
+}
+
+// -----------------------------------------------------------------------------
+// 十六、选型准则（验证集多准则加权评分，权重之和 = 1）
+// -----------------------------------------------------------------------------
+
+struct Row {
+    std::string key, name, cat;
+    bool baseline = false;
+    Vec fittedVals, fc;
+    Metrics train, val, test, all;
+    InfoCrit ic;
+    RollRes msVal, msTest;
+    AlarmStat alarmVal, alarmTest;
+    double params = 0, timeMs = 0;
+    double score = 0, dmP = 1.0;
+    int rank = 0;
+};
+
+struct Crit {
+    std::string key, shortName, label;
+    double weight;
+    int dir;                                   // -1 越小越好，+1 越大越好
+    bool rangeNorm;                            // 信息准则类按极差归一化
+    std::function<double(const Row&, bool)> get;   // 第二参数 true = 用测试集
+};
+
+inline const std::vector<Crit>& criteria() {
+    static const std::vector<Crit> C = {
+        {"rmse", "RMSE", "一步预测 RMSE（mg/L）", 0.25, -1, false,
+         [](const Row& r, bool t) { return t ? r.test.rmse : r.val.rmse; }},
+        {"ms", "多步RMSE", "6 步滚动回测 RMSE（mg/L）", 0.15, -1, false,
+         [](const Row& r, bool t) { return t ? r.msTest.rmse : r.msVal.rmse; }},
+        {"mae", "MAE", "平均绝对误差（mg/L）", 0.10, -1, false,
+         [](const Row& r, bool t) { return t ? r.test.mae : r.val.mae; }},
+        {"r2", "R²", "决定系数", 0.05, 1, false,
+         [](const Row& r, bool t) { return t ? r.test.r2 : r.val.r2; }},
+        {"usable", "可用率", "工程可用率（误差 ≤ 0.3 mg/L，%）", 0.10, 1, false,
+         [](const Row& r, bool t) { return t ? r.test.usable : r.val.usable; }},
+        {"gap", "泛化差距", "验证 RMSE / 训练 RMSE（越接近 1 越稳定）", 0.10, -1, false,
+         [](const Row& r, bool t) {
+             double v = t ? r.test.rmse : r.val.rmse;
+             return v / std::max(1e-9, r.train.rmse);
+         }},
+        {"bic", "BIC", "贝叶斯信息准则（越小越简约）", 0.05, -1, true,
+         [](const Row& r, bool) { return r.ic.bic; }},
+        {"alert", "预警命中", "预警命中 F1（以预警线为界，6 步预报）", 0.20, 1, false,
+         [](const Row& r, bool t) { return t ? r.alarmTest.f1 : r.alarmVal.f1; }}};
+    return C;
+}
+
+// 多准则加权评分：误差类按比值归一化，信息准则按极差归一化；返回按分数降序的下标
+inline std::vector<size_t> scoreRows(std::vector<Row>& rows, bool useTest = false) {
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < rows.size(); i++)
+        if (!rows[i].baseline) idx.push_back(i);
+    if (idx.empty()) return idx;
+
+    std::vector<std::map<std::string, double>> scaled(idx.size());
+    for (const Crit& cr : criteria()) {
+        Vec vs;
+        for (size_t i : idx) vs.push_back(cr.get(rows[i], useTest));
+        double best = cr.dir < 0 ? *std::min_element(vs.begin(), vs.end())
+                                 : *std::max_element(vs.begin(), vs.end());
+        double worst = cr.dir < 0 ? *std::max_element(vs.begin(), vs.end())
+                                  : *std::min_element(vs.begin(), vs.end());
+        for (size_t k = 0; k < idx.size(); k++) {
+            double v = vs[k], s;
+            if (cr.rangeNorm) {
+                s = (worst == best) ? 1.0 : (cr.dir < 0 ? (worst - v) / (worst - best)
+                                                        : (v - worst) / (best - worst));
+            } else {
+                s = cr.dir < 0 ? (best > 0 ? best / std::max(v, 1e-12) : 1.0)
+                               : (best > 0 ? v / best : 1.0);
+            }
+            scaled[k][cr.key] = std::max(0.0, std::min(1.0, s));
+        }
+    }
+    double wsum = 0.0;
+    for (const Crit& cr : criteria()) wsum += cr.weight;
+    for (size_t k = 0; k < idx.size(); k++) {
+        double s = 0.0;
+        for (const Crit& cr : criteria()) s += cr.weight * scaled[k][cr.key];
+        rows[idx[k]].score = s / wsum;
+    }
+    std::sort(idx.begin(), idx.end(),
+              [&](size_t a, size_t b) { return rows[a].score > rows[b].score; });
+    for (size_t k = 0; k < idx.size(); k++) rows[idx[k]].rank = int(k) + 1;
+    return idx;
+}
+
+// -----------------------------------------------------------------------------
+// 十七、一键全流程：三集评估 + 多步回测 + 预警命中 + 选型 + DM 检验
+// -----------------------------------------------------------------------------
+
+struct EvalResult {
+    std::vector<Row> rows;
+    std::vector<size_t> order;
+    int best = -1, testBest = -1, bestBase = -1;
+    double warn = 5.0;
+};
+
+inline EvalResult evaluateAll(const Ctx& c, const std::map<std::string, Trained>& models,
+                             int H = 6, double warn = 5.0) {
+    EvalResult er;
+    er.warn = warn;
+    double mu = c.mu.at("do"), sd = c.sd.at("do");
+    auto toRaw = [&](const Vec& v) {
+        Vec o = v;
+        for (double& x : o) x = x * sd + mu;
+        return o;
+    };
+
+    for (const std::string& key : modelKeys()) {
+        auto it = models.find(key);
+        if (it == models.end()) continue;
+        const Trained& tr = it->second;
+        Row r;
+        r.key = key;
+        r.name = tr.name;
+        r.cat = specs().at(key).cat;
+        r.params = double(tr.params);
+        r.fittedVals = toRaw(fitted(c, tr));
+        r.fc = toRaw(forecast(c, tr, 72));
+        r.train = metrics(c.values, r.fittedVals, c.L, c.nTrain, c.trainStride);
+        r.val = metrics(c.values, r.fittedVals, c.nTrain, c.nValEnd);
+        r.test = metrics(c.values, r.fittedVals, c.nValEnd, c.n);
+        r.all = r.test;
+        r.ic = infoCrit(r.train.n, r.train.sse, tr.params ? tr.params : 1);
+        r.msVal = rollBacktestModel(c, tr, c.nTrain, c.nValEnd, H);
+        r.msTest = rollBacktestModel(c, tr, c.nValEnd, c.n, H);
+        auto pred = [&](int s, int h) {
+            Vec p = forecastFrom(c, tr, s, h);
+            for (double& v : p) v = v * sd + mu;
+            return p;
+        };
+        r.alarmVal = alarmStats(c, pred, c.nTrain, c.nValEnd, warn, H);
+        r.alarmTest = alarmStats(c, pred, c.nValEnd, c.n, warn, H);
+        er.rows.push_back(r);
+    }
+
+    // 参照基线：持续性
+    {
+        Row r;
+        r.key = "Persistence";
+        r.name = "持续性基线";
+        r.cat = "参照基线";
+        r.baseline = true;
+        r.fittedVals = toRaw(persistenceFitted(c));
+        r.fc = toRaw(persistenceForecast(c, c.n, 72));
+        r.train = metrics(c.values, r.fittedVals, c.L, c.nTrain, c.trainStride);
+        r.val = metrics(c.values, r.fittedVals, c.nTrain, c.nValEnd);
+        r.test = metrics(c.values, r.fittedVals, c.nValEnd, c.n);
+        r.all = r.test;
+        r.ic = infoCrit(r.train.n, r.train.sse, 1);
+        auto pred = [&](int s, int h) {
+            Vec p = persistenceForecast(c, s, h);
+            for (double& v : p) v = v * sd + mu;
+            return p;
+        };
+        r.msVal = rollBacktest(c, pred, c.nTrain, c.nValEnd, H);
+        r.msTest = rollBacktest(c, pred, c.nValEnd, c.n, H);
+        r.alarmVal = alarmStats(c, pred, c.nTrain, c.nValEnd, warn, H);
+        r.alarmTest = alarmStats(c, pred, c.nValEnd, c.n, warn, H);
+        er.rows.push_back(r);
+    }
+
+    er.order = scoreRows(er.rows, false);
+    if (!er.order.empty()) er.best = int(er.order[0]);
+
+    // 测试集 RMSE 最优（不含基线）与最优基线
+    for (size_t i = 0; i < er.rows.size(); i++) {
+        if (er.rows[i].baseline) {
+            if (er.bestBase < 0 || er.rows[i].test.rmse < er.rows[size_t(er.bestBase)].test.rmse)
+                er.bestBase = int(i);
+        } else if (er.testBest < 0 || er.rows[i].test.rmse < er.rows[size_t(er.testBest)].test.rmse) {
+            er.testBest = int(i);
+        }
+    }
+    // DM 检验：各模型与推荐模型在测试集上比较
+    if (er.best >= 0) {
+        const Row& b = er.rows[size_t(er.best)];
+        for (size_t i = 0; i < er.rows.size(); i++)
+            if (int(i) != er.best && !er.rows[i].baseline)
+                er.rows[i].dmP = dmTest(c, er.rows[i].fittedVals, b.fittedVals);
+    }
+    return er;
+}
+}  // namespace km
+
+// =============================================================================
+// 自检 demo：合成五路传感器数据 → 体检 → 三集切分 → 训练 → 评估 → 解释
+// 编译：g++ -std=c++17 -O2 km_core.cpp -o km_core
+// =============================================================================
+#ifndef KM_NO_DEMO
+
+int main() {
+    using namespace km;
+
+    const int n = 600;
+    std::vector<double> doV, tmp, ec, turb, ph;
+    doV.resize(size_t(n)); tmp.resize(size_t(n)); ec.resize(size_t(n));
+    turb.resize(size_t(n)); ph.resize(size_t(n));
+    Rng rr(12345u);
+    for (int t = 0; t < n; t++) {
+        double day = 2.0 * PI * t / 144.0;                       // 日周期（10 分钟一步）
+        double base = 7.2 + 1.1 * std::sin(day) + 0.35 * std::sin(2.0 * day + 0.7);
+        double dip = (t > 420 && t < 480)                         // 一次低氧事件
+                         ? -2.4 * std::exp(-std::pow((t - 450) / 14.0, 2)) : 0.0;
+        doV[size_t(t)] = std::max(0.6, base + dip + 0.05 * normal(rr));
+        tmp[size_t(t)] = 24.0 + 3.5 * std::sin(day + 1.2) + 0.15 * normal(rr);
+        ec[size_t(t)] = 620.0 + 45.0 * std::sin(day * 0.5) + 2.0 * normal(rr);
+        turb[size_t(t)] = 90.0 + 30.0 * std::cos(day * 0.8) + 1.5 * normal(rr);
+        ph[size_t(t)] = 7.6 + 0.25 * std::sin(day * 1.5) + 0.02 * normal(rr);
+    }
+    for (int k = 0; k < 6; k++) doV[size_t(180 + k)] = std::numeric_limits<double>::quiet_NaN();  // 缺失
+    doV[300] = 19.5;                                              // 越界
+    doV[330] = 12.8;                                              // 尖峰
+
+    std::map<std::string, Vec> raw = {
+        {"do", doV}, {"temp", tmp}, {"ec", ec}, {"turb", turb}, {"ph", ph}};
+
+    std::vector<std::string> times;
+    times.resize(size_t(n));
+    for (int t = 0; t < n; t++) {
+        int mins = 8 * 60 + t * 10;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "2026-05-01 %02d:%02d", (mins / 60) % 24, mins % 60);
+        times[size_t(t)] = buf;
+    }
+
+    QC q = inspect(raw, 10.0);
+    std::printf("[数据体检] 样本 %d，问题 %zu 项，质量得分 %d（%s），越界/尖峰/缺失合计 %d，卡死段 %d\n",
+                q.n, q.issues.size(), q.score, q.grade.c_str(), q.bad, q.flat);
+
+    PrepOpt po;
+    po.L = LB;
+    po.stepMin = 10.0;
+    po.todMin = todMinutes(times);
+    Ctx ctx = prepare(q.cleaned, po);
+    std::printf("[三集切分] 训练 %d / 验证 %d / 测试 %d，在岗通道 %zu，输入维度 %d，指纹 %s\n",
+                ctx.nTrain, ctx.nVal, ctx.nTest, ctx.ch.size(), ctx.F, ctx.hash.c_str());
+
+    FitOpts fo;
+    fo.epochs = 6;
+    fo.patience = 3;
+    std::map<std::string, Trained> models;
+    for (const char* key : {"ARIMA", "MS-LR", "LSTM"}) {
+        Trained tr = fit(ctx, key, fo);
+        std::printf("[训练] %-22s 参数 %6ld，轮次 %d/%d，验证损失 %.5f\n",
+                    tr.name.c_str(), tr.params, tr.bestEpoch, tr.epochs,
+                    std::isfinite(tr.bestVal) ? tr.bestVal : 0.0);
+        models[key] = std::move(tr);
+    }
+
+    EvalResult er = evaluateAll(ctx, models, 6, 4.0);
+    std::printf("\n%-22s %8s %8s %6s %7s %7s %8s %6s\n",
+                "模型", "验证RMSE", "测试RMSE", "R²", "可用率%", "预警F1", "参数", "DM p");
+    for (size_t i : er.order) {
+        const Row& r = er.rows[i];
+        std::printf("%-22s %8.3f %8.3f %6.2f %7.1f %7.2f %8.0f %6.3f\n",
+                    r.name.c_str(), r.val.rmse, r.test.rmse, r.test.r2,
+                    r.test.usable, r.alarmVal.f1, r.params, r.dmP);
+    }
+    for (const Row& r : er.rows)
+        if (r.baseline)
+            std::printf("%-22s %8.3f %8.3f %6.2f %7.1f %7.2f %8.0f %6s\n",
+                        r.name.c_str(), r.val.rmse, r.test.rmse, r.test.r2,
+                        r.test.usable, r.alarmVal.f1, r.params, "-");
+
+    if (er.best >= 0) {
+        const Row& b = er.rows[size_t(er.best)];
+        std::printf("\n[推荐模型] %s（验证集多准则加权第 1，得分 %.3f）\n", b.name.c_str(), b.score);
+
+        Trained& best = models[b.key];
+        int H = 12;
+        Vec fcZ = forecast(ctx, best, H);
+        double mu = ctx.mu.at("do"), sd = ctx.sd.at("do");
+        Vec fc(fcZ.size(), 0.0);
+        for (size_t i = 0; i < fcZ.size(); i++) fc[i] = fcZ[i] * sd + mu;
+        Band bd = band(ctx, b.fittedVals, fc, H, 200);
+
+        std::printf("\n[未来 %d 步（每步 10 分钟）]\n%6s %8s %8s %8s %10s\n", H, "步", "中位", "下限", "上限", "跌破4.0概率");
+        int below = 0;
+        for (double v : bd.minPath) if (v < 4.0) below++;
+        for (int h = 0; h < H; h++)
+            std::printf("%6d %8.3f %8.3f %8.3f %10.2f%%\n", h + 1, bd.med[size_t(h)],
+                        bd.lo[size_t(h)], bd.hi[size_t(h)],
+                        double(below) / double(bd.minPath.size()) * 100.0);
+
+        int t = ctx.n - 1;
+        Exp ex = explain(ctx, best, t);
+        finalizeExp(ex, &ctx);
+        std::printf("\n[可解释性 @t=%d] 基线 %.3f → 预测 %.3f（真实 %.3f），六步斜率 %+.3f mg/L\n",
+                    t, ex.base, ex.pred, ex.hasTrue ? ex.trueNext : 0.0, ex.slope6);
+        for (size_t i = 0; i < ex.playerKeys.size(); i++)
+            std::printf("  传感器 %-6s 贡献 %+7.4f（占比 %5.1f%%）\n",
+                        ex.playerKeys[i].c_str(), ex.playerPhi[i], ex.playerShare[i] * 100.0);
+        for (int i = 0; i < 3; i++)
+            std::printf("  时段   %-22s 贡献 %+7.4f（占比 %5.1f%%）\n",
+                        ex.sliverNames[size_t(i)].c_str(), ex.sliverPhi[size_t(i)],
+                        ex.sliverShare[size_t(i)] * 100.0);
+
+        CorrMat cm = corrMatrix(ctx);
+        std::printf("\n[传感器耦合矩阵（一阶差分 Pearson）]\n%8s", "");
+        for (auto& nm : cm.names) std::printf("%8s", nm.c_str());
+        std::printf("\n");
+        for (size_t i = 0; i < cm.m.size(); i++) {
+            std::printf("%8s", cm.names[i].c_str());
+            for (double v : cm.m[i]) std::printf("%8.2f", v);
+            std::printf("\n");
+        }
+    }
+    return 0;
+}
+
+#endif  // KM_NO_DEMO
+ ---- */
